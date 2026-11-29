@@ -31,14 +31,28 @@ use sqlx::PgPool;
 
 const HELP: &str = "\
 Commands:
-  create-account --name NAME [--plan free|trial|paid] [--trial-days N]
-                 [--monthly-requests N|unlimited] [--hourly-requests N|unlimited]
-                 [--grace-hourly-requests N|unlimited] [--max-tenants N|unlimited]
-                 [--rate-limit N|unlimited] [--key-label LABEL] [--no-key]
-      Free: 120 requests/hour (600/hour for 24 h after the first time it
-      goes over), 10 req/s, no end date.
-      Trial (the default): 14 days, 100000 requests/month, 1000 tenants, 50 req/s.
-      Paid: unlimited. Issues a first API key unless --no-key.
+  create-account --name NAME [--plan free|starter|pro|scale|trial|paid] [--trial-days N]
+                 [--monthly-actions N|unlimited] [--hourly-actions N|unlimited]
+                 [--grace-hourly-actions N|unlimited] [--max-tenants N|unlimited]
+                 [--rate-limit N|unlimited] [--burst N|unlimited]
+                 [--read-rate-limit N|unlimited] [--key-label LABEL] [--no-key]
+      An action is a grant or a charge; finishing a charge, reads and
+      settings don't count toward the hourly and monthly limits.
+      --rate-limit is the normal rate of actions (writes) per second, and
+      --burst the most in any one second: above the normal rate is allowed
+      1% of the time. A charge is one action, split between its reserve and
+      its commit. --read-rate-limit is reads per second, a separate budget.
+      Plans (actions/s normal, burst, reads/s):
+        free     120 actions/hour (600/hour for 24 h after the first time it
+                 goes over), burst 5, reads 10; no end date
+        starter  $19:  2, burst 20, reads 50
+        pro      $97:  25, burst 250, reads 250
+        scale    $247: 300, burst 1000, reads 1000
+        trial    (the default) 7 days on scale's limits
+        paid     custom: unlimited unless set
+      Issues a first API key unless --no-key.
+      (--monthly-requests, --hourly-requests and --grace-hourly-requests
+      still work as the old names of the *-actions flags.)
   create-key    --account ID [--label LABEL]
   revoke-key    --key KEY_ID
   accounts
@@ -52,9 +66,10 @@ Commands:
   set-plan      --account ID --plan free|trial|paid [--keep-limits]
       Applies the plan's limits (an upgrade to paid lifts them all) unless
       --keep-limits.
-  set-limits    --account ID [--monthly-requests N|unlimited]
-                [--hourly-requests N|unlimited] [--grace-hourly-requests N|unlimited]
+  set-limits    --account ID [--monthly-actions N|unlimited]
+                [--hourly-actions N|unlimited] [--grace-hourly-actions N|unlimited]
                 [--max-tenants N|unlimited] [--rate-limit N|unlimited]
+                [--burst N|unlimited] [--read-rate-limit N|unlimited]
   extend-grace  --account ID --hours N
       Gives N more hours at the grace limit (starting now if it is over or
       has not started).
@@ -127,7 +142,7 @@ fn fmt_time(t: DateTime<Utc>) -> String {
 }
 
 fn plan_flag(value: &str) -> Result<Plan, String> {
-    Plan::parse(value).ok_or_else(|| "--plan must be free, trial or paid".to_owned())
+    Plan::parse(value).ok_or_else(|| "--plan must be free, starter, pro, scale, trial or paid".to_owned())
 }
 
 /// Short grace-period state for `list`.
@@ -144,30 +159,47 @@ fn print_limits(a: &Account) {
     if let Some(ends) = a.trial_ends_at {
         println!("  trial ends        {}", fmt_time(ends));
     }
-    println!("  requests/month    {}", fmt_limit(a.monthly_request_limit));
-    println!("  requests/hour     {}", fmt_limit(a.hourly_request_limit));
+    println!("  actions/month     {}", fmt_limit(a.monthly_request_limit));
+    println!("  actions/hour      {}", fmt_limit(a.hourly_request_limit));
     if a.hourly_request_limit.is_some() {
         println!(
             "  grace period      {}",
             match (a.grace_hourly_request_limit, a.grace_ends_at) {
                 (None, _) => "none".to_owned(),
-                (Some(g), None) => format!("{g} requests/hour for {} h, not started", accounts::GRACE_PERIOD_HOURS),
-                (Some(g), Some(ends)) if ends > Utc::now() => format!("{g} requests/hour until {}", fmt_time(ends)),
+                (Some(g), None) => format!("{g} actions/hour for {} h, not started", accounts::GRACE_PERIOD_HOURS),
+                (Some(g), Some(ends)) if ends > Utc::now() => format!("{g} actions/hour until {}", fmt_time(ends)),
                 (Some(_), Some(ends)) => format!("used, ended {}", fmt_time(ends)),
             }
         );
     }
     println!("  max tenants       {}", fmt_limit(a.max_tenants));
-    println!("  rate limit/sec    {}", fmt_limit(a.rate_limit_per_sec));
+    let normal = match (a.rate_limit_per_sec, a.hourly_request_limit) {
+        (None, Some(_)) => "set by the hourly limit".to_owned(),
+        (rate, _) => fmt_limit(rate),
+    };
+    println!("  actions/second    {normal}");
+    println!("  burst/second      {}", fmt_limit(a.burst_per_sec));
+    println!("  reads/second      {}", fmt_limit(a.read_rate_limit_per_sec));
+}
+
+/// The hourly and monthly limits count actions (grants and charges). They
+/// were once request limits, so `--*-requests` still works for `--*-actions`.
+fn action_limit<T: std::str::FromStr>(flags: &Flags, name: &str, old_name: &str) -> Result<Option<Option<T>>, String> {
+    match flags.limit(name)? {
+        Some(value) => Ok(Some(value)),
+        None => flags.limit(old_name),
+    }
 }
 
 fn limit_change(flags: &Flags) -> Result<LimitChange, String> {
     Ok(LimitChange {
-        monthly_request_limit: flags.limit("monthly-requests")?,
-        hourly_request_limit: flags.limit("hourly-requests")?,
-        grace_hourly_request_limit: flags.limit("grace-hourly-requests")?,
+        monthly_request_limit: action_limit(flags, "monthly-actions", "monthly-requests")?,
+        hourly_request_limit: action_limit(flags, "hourly-actions", "hourly-requests")?,
+        grace_hourly_request_limit: action_limit(flags, "grace-hourly-actions", "grace-hourly-requests")?,
         max_tenants: flags.limit("max-tenants")?,
         rate_limit_per_sec: flags.limit("rate-limit")?,
+        burst_per_sec: flags.limit("burst")?,
+        read_rate_limit_per_sec: flags.limit("read-rate-limit")?,
     })
 }
 
@@ -375,6 +407,12 @@ async fn run(pool: &PgPool, command: &str, flags: &Flags) -> Result<(), String> 
             if let Some(v) = change.rate_limit_per_sec {
                 new.rate_limit_per_sec = v;
             }
+            if let Some(v) = change.burst_per_sec {
+                new.burst_per_sec = v;
+            }
+            if let Some(v) = change.read_rate_limit_per_sec {
+                new.read_rate_limit_per_sec = v;
+            }
             let account = accounts::create_account(&pool, &new).await.map_err(db)?;
             println!("Created account {} ({}, plan {})", account.id, account.name, account.plan);
             print_limits(&account);
@@ -411,14 +449,14 @@ async fn run(pool: &PgPool, command: &str, flags: &Flags) -> Result<(), String> 
         "list" => {
             let all = accounts::list_accounts(&pool).await.map_err(db)?;
             println!(
-                "{:<26} {:<24} {:<6} {:<10} {:<11} {:>5} {:>8} {:>14} {:>12} {:<17}",
-                "account", "name", "plan", "status", "trial ends", "keys", "tenants", "requests/mo", "requests/h",
+                "{:<26} {:<24} {:<8} {:<10} {:<11} {:>5} {:>8} {:>14} {:>12} {:<17}",
+                "account", "name", "plan", "status", "trial ends", "keys", "tenants", "actions/mo", "actions/h",
                 "grace"
             );
             for s in all {
                 let a = &s.account;
                 println!(
-                    "{:<26} {:<24} {:<6} {:<10} {:<11} {:>5} {:>8} {:>14} {:>12} {:<17}",
+                    "{:<26} {:<24} {:<8} {:<10} {:<11} {:>5} {:>8} {:>14} {:>12} {:<17}",
                     a.id,
                     a.name.chars().take(24).collect::<String>(),
                     a.plan,

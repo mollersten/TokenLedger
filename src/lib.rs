@@ -28,7 +28,10 @@ pub static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 pub struct AppState {
     pub pool: PgPool,
     pub auth: Arc<auth::AuthCache>,
+    /// Actions (writes) per second.
     pub limiter: Arc<auth::RateLimiter>,
+    /// Reads per second.
+    pub read_limiter: Arc<auth::RateLimiter>,
     pub usage: Arc<auth::UsageMeter>,
     pub gates: Arc<gate::Gates>,
     pub import_caps: import::ImportCaps,
@@ -45,6 +48,7 @@ impl AppState {
             pool,
             auth: Arc::new(auth::AuthCache::new(ttl)),
             limiter: Arc::new(auth::RateLimiter::default()),
+            read_limiter: Arc::new(auth::RateLimiter::default()),
             usage: Arc::new(auth::UsageMeter::default()),
             gates: Arc::new(gate::Gates::default()),
             import_caps: import::ImportCaps::default(),

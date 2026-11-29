@@ -111,7 +111,13 @@ async fn moving_an_account_to_the_trial_plan_gives_it_a_trial_window() {
     let account = accounts::get_account(&app.pool, &app.account_id).await.unwrap().unwrap();
     let ends = account.trial_ends_at.expect("a trial must have an end");
     let days = (ends - chrono::Utc::now()).num_days();
-    assert!((13..=14).contains(&days), "trial ends in {days} days");
+    assert!((6..=7).contains(&days), "trial ends in {days} days");
+    // A trial runs on the Scale plan's limits.
+    let scale = accounts::Plan::Scale.speed().unwrap();
+    assert_eq!(
+        (account.rate_limit_per_sec, account.burst_per_sec, account.read_rate_limit_per_sec),
+        (scale.actions_per_sec, Some(scale.burst_per_sec), Some(scale.reads_per_sec))
+    );
 }
 
 #[tokio::test]

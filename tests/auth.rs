@@ -141,9 +141,9 @@ async fn suspended_accounts_and_expired_trials_are_refused() {
 }
 
 #[tokio::test]
-async fn per_account_rate_limit_returns_429_with_retry_after() {
+async fn per_account_read_limit_returns_429_with_retry_after() {
     let mut account = unlimited();
-    account.rate_limit_per_sec = Some(5);
+    account.read_rate_limit_per_sec = Some(5);
     let app = TestApp::spawn_with(account).await;
     let path = format!("/v1/tenants/{}/wallet", unique_tenant("cus_rate"));
     // A second key draws from the same per-account budget.
@@ -170,21 +170,80 @@ async fn per_account_rate_limit_returns_429_with_retry_after() {
 }
 
 #[tokio::test]
+async fn reads_and_actions_have_separate_per_second_budgets() {
+    let mut account = unlimited();
+    account.rate_limit_per_sec = Some(2);
+    account.read_rate_limit_per_sec = Some(2);
+    let app = TestApp::spawn_with(account).await;
+    let tenant = unique_tenant("cus_split");
+    let path = format!("/v1/tenants/{tenant}/wallet");
+
+    // Two grants use this second's actions; a third waits...
+    assert_eq!(app.grant_raw(&tenant, 1).await.status, StatusCode::OK);
+    assert_eq!(app.grant_raw(&tenant, 1).await.status, StatusCode::OK);
+    let res = app.grant_raw(&tenant, 1).await;
+    assert_eq!(res.status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(res.body["message"].as_str().unwrap().contains("2 actions in any one second"), "{}", res.body);
+
+    // ...while reads have a budget of their own.
+    assert_eq!(app.get(&path).await.status, StatusCode::OK);
+    assert_eq!(app.get(&path).await.status, StatusCode::OK);
+    let res = app.get(&path).await;
+    assert_eq!(res.status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(res.body["message"].as_str().unwrap().contains("2 reads per second"), "{}", res.body);
+}
+
+#[tokio::test]
+async fn a_charge_is_one_action_per_second_and_always_finishes() {
+    let mut account = unlimited();
+    account.rate_limit_per_sec = Some(1);
+    let app = TestApp::spawn_with(account).await;
+    let tenant = unique_tenant("cus_halves");
+    app.grant(&tenant, 100).await;
+    tokio::time::sleep(Duration::from_millis(1100)).await; // the grant used this second's action
+
+    // Starting a charge is half an action: two start this second, a third waits.
+    let first = app.reserve(&tenant, 5, 60).await;
+    let second = app.reserve(&tenant, 5, 60).await;
+    assert_eq!((first.status, second.status), (StatusCode::OK, StatusCode::OK), "{} {}", first.body, second.body);
+    let third = app.reserve(&tenant, 5, 60).await;
+    assert_eq!(third.status, StatusCode::TOO_MANY_REQUESTS, "{}", third.body);
+
+    // Finishing is the other half, and may borrow: both commits go through
+    // although this second's budget is spent.
+    for hold in [&first, &second] {
+        let body = json!({ "tenant_id": tenant, "reservation_id": hold.body["reservation_id"], "actual_credits_used": 5 });
+        let res = app.post("/v1/credits/commit", &new_key(), body).await;
+        assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    }
+    assert_eq!(app.balances(&tenant).await, (90, 0));
+
+    // Made-up commits run out once the borrowing allowance is used.
+    let body = json!({ "tenant_id": tenant, "reservation_id": uuid::Uuid::new_v4(), "actual_credits_used": 1 });
+    let res = app.post("/v1/credits/commit", &new_key(), body).await;
+    assert_eq!(res.status, StatusCode::TOO_MANY_REQUESTS, "{}", res.body);
+}
+
+#[tokio::test]
 async fn monthly_quota_is_enforced_and_persisted() {
     let mut account = unlimited();
     account.monthly_request_limit = Some(3);
     let app = TestApp::spawn_with(account).await;
     let tenant = unique_tenant("cus_quota");
 
+    // The quota counts actions: three grants. The read in between is free.
     app.grant(&tenant, 1).await;
     app.grant(&tenant, 1).await;
     assert_eq!(app.get(&format!("/v1/tenants/{tenant}/wallet")).await.status, StatusCode::OK);
+    app.grant(&tenant, 1).await;
     let res = app.grant_raw(&tenant, 1).await;
     assert_eq!(res.status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(res.body["error"], "monthly_quota_exceeded");
     let retry: u64 = res.headers.get(header::RETRY_AFTER).unwrap().to_str().unwrap().parse().unwrap();
     assert!(retry > 0 && retry <= 31 * 86_400, "retry after the month resets: {retry}");
-    assert_eq!(app.balances(&tenant).await, (2, 0), "the rejected grant did nothing");
+    assert_eq!(app.balances(&tenant).await, (3, 0), "the rejected grant did nothing");
+    let read = app.get(&format!("/v1/tenants/{tenant}/wallet")).await;
+    assert_eq!(read.status, StatusCode::OK, "reads are never refused by the quota");
 
     assert_eq!(app.state.usage.flush(&app.pool).await.unwrap(), 2, "one hourly and one monthly row");
     let recorded: i64 = sqlx::query_scalar("SELECT request_count FROM account_usage WHERE account_id = $1")
@@ -192,21 +251,26 @@ async fn monthly_quota_is_enforced_and_persisted() {
         .fetch_one(&app.pool)
         .await
         .unwrap();
-    assert_eq!(recorded, 3, "only accepted requests are counted");
+    assert_eq!(recorded, 3, "only accepted actions are counted");
 
     // A new server process picks the count up from the database.
     let restarted = backend::router(backend::AppState::new(test_pool().await));
     let api = common::Api { router: restarted, api_key: app.api.api_key.clone() };
-    let res = send(&api, Method::GET, &format!("/v1/tenants/{tenant}/wallet"), None, None).await;
-    assert_eq!(res.status, StatusCode::TOO_MANY_REQUESTS);
+    let grant = |api: common::Api| {
+        let tenant = tenant.clone();
+        async move {
+            let body = json!({ "tenant_id": tenant, "amount": 1 });
+            send(&api, Method::POST, "/v1/credits/grant", Some(&new_key()), Some(body)).await
+        }
+    };
+    assert_eq!(grant(api).await.status, StatusCode::TOO_MANY_REQUESTS);
 
-    // Raising the limit lets traffic through again.
+    // Raising the limit lets actions through again.
     let change = LimitChange { monthly_request_limit: Some(Some(10)), ..LimitChange::default() };
     accounts::set_limits(&app.pool, &app.account_id, &change).await.unwrap();
     let fresh = backend::router(backend::AppState::new(test_pool().await));
     let api = common::Api { router: fresh, api_key: app.api.api_key.clone() };
-    let res = send(&api, Method::GET, &format!("/v1/tenants/{tenant}/wallet"), None, None).await;
-    assert_eq!(res.status, StatusCode::OK);
+    assert_eq!(grant(api).await.status, StatusCode::OK);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]

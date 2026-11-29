@@ -9,28 +9,44 @@
 //!    plan and limit changes take effect within that window.
 //! 3. The account must be active (403 `account_suspended`) and, on the trial
 //!    plan, inside its trial window (403 `trial_expired`).
-//! 4. Per-account token bucket at `rate_limit_per_sec`, shared by all of the
-//!    account's keys (429 `rate_limited`, with `Retry-After`).
+//! 4. Per-second limits, shared by all of the account's keys (429
+//!    `rate_limited`, with `Retry-After`), with separate budgets for writes
+//!    and reads:
+//!    - writes, in actions: a grant is one action, and a charge is one action
+//!      split between its reserve (half) and its commit or release (half).
+//!      An account may run at its normal rate (`rate_limit_per_sec`) all the
+//!      time, and above it up to its burst (`burst_per_sec`, the most in any
+//!      one second) for at most [`BURST_SHARE`] of the time: a second budget
+//!      refills at the normal rate and holds [`BURST_SECONDS`] of bursting.
+//!      Finishing a charge may borrow, so a charge that has started is not
+//!      refused for want of budget, while made-up commits still run out;
+//!    - reads (`read_rate_limit_per_sec`): wallet and settings reads.
 //! 5. Hourly limit per account and clock hour, UTC (429
-//!    `hourly_limit_exceeded`). The first request over `hourly_request_limit`
+//!    `hourly_limit_exceeded`). The first action over `hourly_request_limit`
 //!    starts the account's one-time grace period: for
 //!    [`GRACE_PERIOD_HOURS`](crate::accounts::GRACE_PERIOD_HOURS) the limit is
 //!    `grace_hourly_request_limit` instead. After that the plain limit applies
 //!    until the account moves to a plan without one. Accounts with an hourly
 //!    limit get `X-RateLimit-*` headers on every response (see
 //!    [`HourlyQuota`]).
-//! 6. Monthly request quota (429 `monthly_quota_exceeded`).
+//! 6. Monthly quota (429 `monthly_quota_exceeded`).
 //!
-//! Steps 4-6 apply to the customers' own actions only: `/v1/import` (moving
-//! customers over from another system) is neither limited nor counted here
-//! (it has its own daily safety caps, and the tenant limit still applies). A
-//! tenant's balance can be imported only once, so later top-ups must go
-//! through `grant`, which counts. A new tenant's first balance, though, can
-//! come through an import without counting.
+//! The hourly and monthly limits count **actions**, not requests (see
+//! [`Usage`]): a grant or a reserve counts once, and so each charge counts
+//! once. Finishing a charge (commit, release), reads and settings are limited
+//! per second only, so a charge that has started can always be finished.
+//! (The `*_request_limit` and `request_count` names in the database predate
+//! this.)
 //!
-//! Requests are counted in memory and flushed to `account_hourly_usage` and
+//! `/v1/import` (moving customers over from another system) is neither
+//! limited nor counted here. It has its own daily safety caps, and the tenant
+//! limit still applies. A tenant's balance can be imported only once, so later
+//! top-ups must go through `grant`, which counts. A new tenant's first
+//! balance, though, can come through an import without counting.
+//!
+//! Actions are counted in memory and flushed to `account_hourly_usage` and
 //! `account_usage` in batches, so the hot path never writes a per-account
-//! row. Only accepted requests are counted.
+//! row. Only accepted actions are counted.
 //!
 //! The rate limiter and the unflushed part of each count are per process:
 //! with N API instances, an account can burst up to N × its per-second rate,
@@ -45,7 +61,7 @@ use std::{
 
 use axum::{
     extract::{Request, State},
-    http::{HeaderMap, HeaderName, HeaderValue, header},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -55,7 +71,7 @@ use tokio::task::JoinHandle;
 
 use crate::{
     AppState,
-    accounts::{self, KEY_LEN, KEY_PREFIX, hash_secret},
+    accounts::{self, KEY_LEN, KEY_PREFIX, Plan, hash_secret},
     error::ApiError,
 };
 
@@ -68,7 +84,7 @@ const MAX_CACHED_KEYS: usize = 10_000;
 pub struct AuthContext {
     pub account_id: String,
     pub key_id: String,
-    pub plan: String,
+    pub plan: Plan,
     pub status: String,
     pub trial_ends_at: Option<DateTime<Utc>>,
     pub monthly_request_limit: Option<i64>,
@@ -76,7 +92,12 @@ pub struct AuthContext {
     pub grace_hourly_request_limit: Option<i32>,
     pub grace_ends_at: Option<DateTime<Utc>>,
     pub max_tenants: Option<i32>,
+    /// The normal rate of actions (writes) per second.
     pub rate_limit_per_sec: Option<i32>,
+    /// The most actions in any one second.
+    pub burst_per_sec: Option<i32>,
+    /// Reads per second.
+    pub read_rate_limit_per_sec: Option<i32>,
     /// Start of the clock hour the hourly figure below belongs to.
     pub usage_hour: DateTime<Utc>,
     /// Requests recorded in `account_hourly_usage` for that hour at lookup time.
@@ -155,7 +176,7 @@ impl AuthCache {
         let ctx = sqlx::query_as::<_, AuthContext>(
             "SELECT a.id AS account_id, k.id AS key_id, a.plan, a.status, a.trial_ends_at, \
                     a.monthly_request_limit, a.hourly_request_limit, a.grace_hourly_request_limit, \
-                    a.grace_ends_at, a.max_tenants, a.rate_limit_per_sec, \
+                    a.grace_ends_at, a.max_tenants, a.rate_limit_per_sec, a.burst_per_sec, a.read_rate_limit_per_sec, \
                     $2::timestamptz AS usage_hour, COALESCE(h.request_count, 0) AS hourly_usage_at_lookup, \
                     $3::timestamptz AS usage_month, COALESCE(u.request_count, 0) AS monthly_usage_at_lookup \
              FROM api_keys k \
@@ -219,29 +240,103 @@ impl AuthCache {
 // Per-account rate limiter (token bucket, burst = one second of traffic)
 // ---------------------------------------------------------------------------
 
+/// Running above the normal rate, up to the burst, is allowed this share of
+/// the time.
+pub const BURST_SHARE: f64 = 0.01;
+/// [`BURST_SHARE`] of an hour: how long an account can burst before it is
+/// back to its normal rate, with the budget refilling while it runs below.
+pub const BURST_SECONDS: f64 = 3_600.0 * BURST_SHARE;
+
+/// One token bucket: refills at `per_sec`, holds `capacity`.
+#[derive(Debug, Clone, Copy)]
+pub struct Bucket {
+    pub per_sec: f64,
+    pub capacity: f64,
+}
+
+impl Bucket {
+    /// One second's worth at `per_sec`.
+    pub fn per_second(per_sec: i32) -> Self {
+        let rate = f64::from(per_sec.max(1));
+        Self { per_sec: rate, capacity: rate }
+    }
+}
+
+/// Which of the buckets passed to [`RateLimiter::take_all`] was short, and
+/// how many seconds until the request would fit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Short {
+    pub bucket: usize,
+    pub retry_after: u64,
+}
+
 #[derive(Default)]
 pub struct RateLimiter {
-    buckets: Mutex<HashMap<String, (f64, Instant)>>,
+    buckets: Mutex<HashMap<(String, usize), (f64, Instant)>>,
 }
 
 impl RateLimiter {
-    /// Take one token from `account_id`'s bucket, or return how many seconds
-    /// until one is available.
+    /// Take one token from `account_id`'s one-second bucket at `per_sec`, or
+    /// return how many seconds until one is available.
     pub fn check(&self, account_id: &str, per_sec: u32) -> Result<(), u64> {
-        let rate = f64::from(per_sec.max(1));
+        let bucket = Bucket::per_second(i32::try_from(per_sec).unwrap_or(i32::MAX));
+        self.take_all(account_id, &[bucket], 1.0, false).map_err(|short| short.retry_after)
+    }
+
+    /// Set one of an account's buckets to `tokens`, as if it had been used:
+    /// for tests that would otherwise run for minutes to spend a budget.
+    #[doc(hidden)]
+    pub fn set_tokens(&self, account_id: &str, bucket: usize, tokens: f64) {
+        let mut state = self.buckets.lock().unwrap_or_else(PoisonError::into_inner);
+        state.insert((account_id.to_owned(), bucket), (tokens, Instant::now()));
+    }
+
+    /// Take `cost` from every one of `account_id`'s `buckets`, or from none
+    /// if any is short. With `may_borrow` a bucket may go down to minus its
+    /// capacity.
+    pub fn take_all(&self, account_id: &str, buckets: &[Bucket], cost: f64, may_borrow: bool) -> Result<(), Short> {
         let now = Instant::now();
-        let mut buckets = self.buckets.lock().unwrap_or_else(PoisonError::into_inner);
-        if !buckets.contains_key(account_id) {
-            buckets.insert(account_id.to_owned(), (rate, now));
+        let mut state = self.buckets.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut short: Option<Short> = None;
+        for (i, bucket) in buckets.iter().enumerate() {
+            let (tokens, updated) = state.entry((account_id.to_owned(), i)).or_insert((bucket.capacity, now));
+            *tokens = (*tokens + now.duration_since(*updated).as_secs_f64() * bucket.per_sec).min(bucket.capacity);
+            *updated = now;
+            let floor = if may_borrow { -bucket.capacity } else { 0.0 };
+            if *tokens - cost < floor {
+                let retry_after = ((cost + floor - *tokens) / bucket.per_sec).ceil().max(1.0) as u64;
+                if short.is_none_or(|s| retry_after > s.retry_after) {
+                    short = Some(Short { bucket: i, retry_after });
+                }
+            }
         }
-        let (tokens, updated) = buckets.get_mut(account_id).expect("inserted above");
-        *tokens = (*tokens + now.duration_since(*updated).as_secs_f64() * rate).min(rate);
-        *updated = now;
-        if *tokens >= 1.0 {
-            *tokens -= 1.0;
-            Ok(())
-        } else {
-            Err(((1.0 - *tokens) / rate).ceil().max(1.0) as u64)
+        if let Some(short) = short {
+            return Err(short);
+        }
+        for i in 0..buckets.len() {
+            if let Some((tokens, _)) = state.get_mut(&(account_id.to_owned(), i)) {
+                *tokens -= cost;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The action budgets for an account with this normal rate and burst: the
+/// burst (the most in any one second) and, when the burst is above the normal
+/// rate, a budget that refills at the normal rate and holds
+/// [`BURST_SECONDS`] of bursting. Empty when the account has neither.
+pub fn action_buckets(normal_per_sec: Option<i32>, burst_per_sec: Option<i32>) -> Vec<Bucket> {
+    match (normal_per_sec, burst_per_sec.or(normal_per_sec)) {
+        (_, None) => Vec::new(),
+        (None, Some(burst)) => vec![Bucket::per_second(burst)],
+        (Some(normal), Some(burst)) if burst <= normal => vec![Bucket::per_second(normal)],
+        (Some(normal), Some(burst)) => {
+            let normal = f64::from(normal.max(1));
+            vec![
+                Bucket::per_second(burst),
+                Bucket { per_sec: normal, capacity: BURST_SECONDS * (f64::from(burst) - normal) },
+            ]
         }
     }
 }
@@ -252,9 +347,9 @@ impl RateLimiter {
 
 /// Where an account stands against its hourly limit, sent as headers:
 ///
-/// - `X-RateLimit-Limit`: requests allowed this hour (the grace limit while
+/// - `X-RateLimit-Limit`: actions allowed this hour (the grace limit while
 ///   the grace period runs)
-/// - `X-RateLimit-Remaining`: requests left this hour
+/// - `X-RateLimit-Remaining`: actions left this hour
 /// - `X-RateLimit-Reset`: when the count resets (Unix seconds)
 /// - `X-RateLimit-Grace-Ends`: when the grace period ends (Unix seconds);
 ///   only sent while it runs
@@ -396,10 +491,21 @@ pub struct UsageMeter {
 }
 
 impl UsageMeter {
-    /// Count one request against the account's hourly and monthly limits.
+    /// Count one action against the account's hourly and monthly limits.
     /// On success, returns where the account stands for the hour if it has
     /// an hourly limit.
     pub fn try_count(&self, ctx: &AuthContext, now: DateTime<Utc>) -> Result<Option<HourlyQuota>, Refusal> {
+        self.check(ctx, now, true)
+    }
+
+    /// Where the account stands for the hour (if it has an hourly limit),
+    /// without counting or refusing anything: for requests that are not
+    /// actions, which still get the rate-limit headers.
+    pub fn peek(&self, ctx: &AuthContext, now: DateTime<Utc>) -> Option<HourlyQuota> {
+        self.check(ctx, now, false).ok().flatten()
+    }
+
+    fn check(&self, ctx: &AuthContext, now: DateTime<Utc>, count: bool) -> Result<Option<HourlyQuota>, Refusal> {
         let hour = hour_start(now);
         let month = month_start(now);
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -438,11 +544,11 @@ impl UsageMeter {
                 let used = usage.hour.used();
                 let quota = HourlyQuota {
                     limit: in_force,
-                    remaining: (in_force - used - 1).max(0),
+                    remaining: (in_force - used - i64::from(count)).max(0),
                     resets_at: hour + TimeDelta::hours(1),
                     grace_ends_at: grace.map(|(_, ends)| ends),
                 };
-                if used >= in_force {
+                if count && used >= in_force {
                     if grace_limit.is_some() && ctx.grace_ends_at.is_none() {
                         return Err(Refusal::StartGrace);
                     }
@@ -451,6 +557,9 @@ impl UsageMeter {
                 Some(quota)
             }
         };
+        if !count {
+            return Ok(quota);
+        }
         if let Some(limit) = ctx.monthly_request_limit
             && usage.month.used() >= limit
         {
@@ -571,17 +680,70 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
 pub struct Admitted {
     pub ctx: Arc<AuthContext>,
     pub hourly: Option<HourlyQuota>,
+    pub prompt: Option<Prompt>,
 }
 
 pub struct Rejected {
     pub error: ApiError,
     /// Sent as headers on hourly-limit rejections.
     pub hourly: Option<HourlyQuota>,
+    pub prompt: Option<Prompt>,
 }
 
 impl From<ApiError> for Rejected {
     fn from(error: ApiError) -> Self {
-        Self { error, hourly: None }
+        Self { error, hourly: None, prompt: None }
+    }
+}
+
+/// The plan an account should move to, sent as `X-Upgrade-To` while its
+/// grace period runs and whenever its plan's limits refuse a request (with
+/// `X-RateLimit-Grace-Ends` during the grace period).
+pub const HEADER_UPGRADE_TO: &str = "x-upgrade-to";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Prompt {
+    pub upgrade_to: Plan,
+    pub grace_ends_at: Option<DateTime<Utc>>,
+}
+
+impl Prompt {
+    /// The prompt for `ctx` now: always while its grace period runs, and on
+    /// a refusal by its plan's limits when `refused`.
+    fn for_account(ctx: &AuthContext, now: DateTime<Utc>, refused: bool) -> Option<Self> {
+        let grace_ends_at = ctx.grace_ends_at.filter(|ends| now < *ends);
+        if grace_ends_at.is_none() && !refused {
+            return None;
+        }
+        ctx.plan.next().map(|upgrade_to| Self { upgrade_to, grace_ends_at })
+    }
+
+    fn write_headers(&self, headers: &mut HeaderMap) {
+        headers.insert(HeaderName::from_static(HEADER_UPGRADE_TO), HeaderValue::from_static(self.upgrade_to.as_str()));
+        if let Some(ends) = self.grace_ends_at
+            && !headers.contains_key(HEADER_GRACE_ENDS)
+        {
+            headers.insert(HeaderName::from_static(HEADER_GRACE_ENDS), HeaderValue::from(ends.timestamp()));
+        }
+    }
+
+    /// One sentence for error messages.
+    fn sentence(&self) -> String {
+        let plan = self.upgrade_to;
+        let speed = plan.speed();
+        match (plan, plan.price_per_month(), speed) {
+            (Plan::Trial, _, _) => format!(
+                "start the {}-day free trial of the Scale plan for more",
+                accounts::TRIAL_DAYS
+            ),
+            (Plan::Paid, _, _) => "contact us about a custom plan for more".to_owned(),
+            (_, Some(price), Some(speed)) => format!(
+                "upgrade to {plan} (${price} a month: {} actions per second, bursts of up to {}) for more",
+                speed.actions_per_sec.unwrap_or_default(),
+                speed.burst_per_sec
+            ),
+            _ => format!("upgrade to {plan} for more"),
+        }
     }
 }
 
@@ -600,24 +762,131 @@ fn hourly_limit_error(ctx: &AuthContext, quota: HourlyQuota, now: DateTime<Utc>)
     let limit = quota.limit;
     let message = match (quota.grace_ends_at, ctx.grace_ends_at) {
         (Some(ends), _) => format!(
-            "this account has used all {limit} requests for this hour allowed during its grace period, \
-             which ends at {}; upgrade the plan to remove the limit",
+            "this account has used all {limit} actions (grants and charges) for this hour allowed during its \
+             grace period, which ends at {}; upgrade the plan to remove the limit",
             ends.to_rfc3339()
         ),
         (None, Some(ended)) if ctx.grace_hourly_request_limit.is_some() => format!(
-            "the {plan} plan allows {limit} requests per hour and this account's grace period ended at {}; \
-             upgrade the plan to send more",
+            "the {plan} plan allows {limit} actions (grants and charges) per hour and this account's grace \
+             period ended at {}; upgrade the plan for more",
             ended.to_rfc3339()
         ),
-        _ => format!("the {plan} plan allows {limit} requests per hour"),
+        _ => format!("the {plan} plan allows {limit} actions (grants and charges) per hour"),
     };
     ApiError::too_many_requests("hourly_limit_exceeded", message, Some(seconds_until(quota.resets_at, now)))
 }
 
-/// Authenticate and check the account's status. When `counted`, also apply
-/// the per-second, hourly and monthly limits and count the request; requests
-/// that are not counted (imports) are checked for status only.
-pub async fn authorize(state: &AppState, headers: &HeaderMap, counted: bool) -> Result<Admitted, Rejected> {
+/// How a request counts toward the account's limits.
+///
+/// | Kind | Per second | Hourly and monthly |
+/// | --- | --- | --- |
+/// | `Grant` | 1 action | 1 action |
+/// | `Reserve` (starts a charge) | ½ action | 1 action |
+/// | `Finish` (commit, release) | ½ action, may borrow | not counted |
+/// | `Write` (settings) | 1 action | not counted |
+/// | `Read` (wallet, settings) | 1 read | not counted |
+/// | `Setup` (import) | not limited | not counted |
+///
+/// Requests that are not counted hourly are never refused by the hourly or
+/// monthly limits, so a charge that has started can always be finished and a
+/// balance can always be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Usage {
+    Setup,
+    Grant,
+    Reserve,
+    Finish,
+    Write,
+    Read,
+}
+
+impl Usage {
+    pub fn of(method: &Method, path: &str) -> Self {
+        match (method, path) {
+            (_, crate::import::ENDPOINT) => Self::Setup,
+            (&Method::POST, "/v1/credits/grant") => Self::Grant,
+            (&Method::POST, "/v1/credits/reserve") => Self::Reserve,
+            (&Method::POST, "/v1/credits/commit" | "/v1/credits/release") => Self::Finish,
+            (&Method::GET, _) => Self::Read,
+            _ => Self::Write,
+        }
+    }
+
+    /// Counted toward the hourly and monthly limits.
+    pub fn is_action(self) -> bool {
+        matches!(self, Self::Grant | Self::Reserve)
+    }
+}
+
+/// Which per-second limit refused a request, and the seconds until it would
+/// fit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Throttle {
+    /// More reads than the account's reads per second.
+    Reads(u64),
+    /// More actions than the burst within one second: wait a moment.
+    Peak(u64),
+    /// The burst budget is spent: the account has run above its normal rate
+    /// for its share of the time. Starts the grace period if it has not run.
+    BurstBudget(u64),
+}
+
+/// Apply the per-second limits `usage` is subject to (see [`Usage`]). During
+/// the grace period the burst budget does not apply: only the burst does.
+fn per_second(state: &AppState, ctx: &AuthContext, usage: Usage, in_grace: bool) -> Result<(), Throttle> {
+    if usage == Usage::Read {
+        let Some(reads) = ctx.read_rate_limit_per_sec else { return Ok(()) };
+        return state
+            .read_limiter
+            .take_all(&ctx.account_id, &[Bucket::per_second(reads)], 1.0, false)
+            .map_err(|short| Throttle::Reads(short.retry_after));
+    }
+    let (cost, may_borrow) = match usage {
+        Usage::Grant | Usage::Write => (1.0, false),
+        Usage::Reserve => (0.5, false),
+        Usage::Finish => (0.5, true),
+        Usage::Setup | Usage::Read => return Ok(()),
+    };
+    let mut buckets = action_buckets(ctx.rate_limit_per_sec, ctx.burst_per_sec);
+    if in_grace {
+        buckets.truncate(1);
+    }
+    state.limiter.take_all(&ctx.account_id, &buckets, cost, may_borrow).map_err(|short| match short.bucket {
+        0 => Throttle::Peak(short.retry_after),
+        _ => Throttle::BurstBudget(short.retry_after),
+    })
+}
+
+fn throttle_error(ctx: &AuthContext, throttle: Throttle, prompt: Option<&Prompt>) -> ApiError {
+    let then = prompt.map_or(String::new(), |p| format!("; {}", p.sentence()));
+    let burst = ctx.burst_per_sec.or(ctx.rate_limit_per_sec).unwrap_or_default();
+    let (message, retry_after) = match throttle {
+        Throttle::Reads(retry_after) => {
+            let reads = ctx.read_rate_limit_per_sec.unwrap_or_default();
+            (format!("this account is limited to {reads} reads per second"), retry_after)
+        }
+        Throttle::Peak(retry_after) => {
+            (format!("this account is limited to {burst} actions in any one second{then}"), retry_after)
+        }
+        Throttle::BurstBudget(retry_after) => {
+            let normal = ctx.rate_limit_per_sec.unwrap_or_default();
+            (
+                format!(
+                    "this account has used its burst time and its one-time grace period: it may run above \
+                     {normal} actions per second (up to {burst}) for {}% of the time, and is back to {normal} \
+                     per second until that budget refills{then}",
+                    (BURST_SHARE * 100.0).round()
+                ),
+                retry_after,
+            )
+        }
+    };
+    ApiError::too_many_requests("rate_limited", message, Some(retry_after))
+}
+
+/// Authenticate and check the account's status, then apply the limits that
+/// `usage` is subject to, counting the request if it is an action.
+pub async fn authorize(state: &AppState, headers: &HeaderMap, usage: Usage) -> Result<Admitted, Rejected> {
     let token = bearer_token(headers).ok_or_else(|| {
         ApiError::unauthorized(
             "missing_api_key",
@@ -634,7 +903,7 @@ pub async fn authorize(state: &AppState, headers: &HeaderMap, counted: bool) -> 
         return Err(ApiError::forbidden("account_suspended", "this account is suspended").into());
     }
     let now = Utc::now();
-    if ctx.plan == "trial"
+    if ctx.plan == Plan::Trial
         && let Some(ends) = ctx.trial_ends_at
         && ends <= now
     {
@@ -644,18 +913,38 @@ pub async fn authorize(state: &AppState, headers: &HeaderMap, counted: bool) -> 
         )
         .into());
     }
-    if !counted {
-        return Ok(Admitted { ctx, hourly: None });
+    if usage == Usage::Setup {
+        return Ok(Admitted { ctx, hourly: None, prompt: None });
     }
-    if let Some(rate) = ctx.rate_limit_per_sec
-        && let Err(retry_after) = state.limiter.check(&ctx.account_id, rate.max(1) as u32)
+    let in_grace = |ctx: &AuthContext| ctx.grace_ends_at.is_some_and(|ends| now < ends);
+    let mut throttled = per_second(state, &ctx, usage, in_grace(&ctx));
+    if let Err(Throttle::BurstBudget(_)) = throttled
+        && ctx.grace_ends_at.is_none()
     {
-        return Err(ApiError::too_many_requests(
-            "rate_limited",
-            format!("this account is limited to {rate} requests per second"),
-            Some(retry_after),
-        )
-        .into());
+        // The first time the burst budget runs out, the grace period starts
+        // instead: for its length the account may run at its burst all the
+        // time, and every response points it to the next plan.
+        let ends = accounts::start_grace(&state.pool, &ctx.account_id).await?;
+        if let Some(ends) = ends {
+            tracing::info!(
+                account = %ctx.account_id,
+                plan = %ctx.plan,
+                grace_ends_at = %ends.to_rfc3339(),
+                "account used its burst budget; grace period running"
+            );
+        }
+        ctx = state.auth.record_grace(&ctx, ends);
+        throttled = per_second(state, &ctx, usage, in_grace(&ctx));
+    }
+    if let Err(throttle) = throttled {
+        let prompt = Prompt::for_account(&ctx, now, !matches!(throttle, Throttle::Reads(_)));
+        let error = throttle_error(&ctx, throttle, prompt.as_ref());
+        return Err(Rejected { error, hourly: None, prompt });
+    }
+    if !usage.is_action() {
+        let hourly = state.usage.peek(&ctx, now);
+        let prompt = Prompt::for_account(&ctx, now, false);
+        return Ok(Admitted { ctx, hourly, prompt });
     }
 
     let mut outcome = state.usage.try_count(&ctx, now);
@@ -676,16 +965,28 @@ pub async fn authorize(state: &AppState, headers: &HeaderMap, counted: bool) -> 
     }
 
     match outcome {
-        Ok(hourly) => Ok(Admitted { ctx, hourly }),
-        Err(Refusal::Hourly(quota)) => {
-            Err(Rejected { error: hourly_limit_error(&ctx, quota, now), hourly: Some(quota) })
+        Ok(hourly) => {
+            let prompt = Prompt::for_account(&ctx, now, false);
+            Ok(Admitted { ctx, hourly, prompt })
         }
-        Err(Refusal::Monthly(limit)) => Err(ApiError::too_many_requests(
-            "monthly_quota_exceeded",
-            format!("this account has used all {limit} requests for this month"),
-            Some(seconds_until(next_month(month_start(now)), now)),
-        )
-        .into()),
+        Err(Refusal::Hourly(quota)) => {
+            let prompt = Prompt::for_account(&ctx, now, true);
+            let mut error = hourly_limit_error(&ctx, quota, now);
+            if let (ApiError::TooManyRequests { message, .. }, Some(prompt)) = (&mut error, prompt.as_ref()) {
+                message.push_str(&format!("; {}", prompt.sentence()));
+            }
+            Err(Rejected { error, hourly: Some(quota), prompt })
+        }
+        Err(Refusal::Monthly(limit)) => {
+            let prompt = Prompt::for_account(&ctx, now, true);
+            let then = prompt.map_or(String::new(), |p| format!("; {}", p.sentence()));
+            let error = ApiError::too_many_requests(
+                "monthly_quota_exceeded",
+                format!("this account has used all {limit} actions (grants and charges) for this month{then}"),
+                Some(seconds_until(next_month(month_start(now)), now)),
+            );
+            Err(Rejected { error, hourly: None, prompt })
+        }
         // `record_grace` sets either an end time or no grace limit, so a
         // second request to start the grace period cannot happen.
         Err(Refusal::StartGrace) => Err(ApiError::internal("grace period did not start").into()),
@@ -693,22 +994,26 @@ pub async fn authorize(state: &AppState, headers: &HeaderMap, counted: bool) -> 
 }
 
 pub async fn require_api_key(State(state): State<AppState>, mut request: Request, next: Next) -> Response {
-    // Moving customers over (`/v1/import`) is set-up, not usage: only the
-    // customers' own actions count toward the account's limits.
-    let counted = request.uri().path() != crate::import::ENDPOINT;
-    match authorize(&state, request.headers(), counted).await {
-        Ok(Admitted { ctx, hourly }) => {
+    let usage = Usage::of(request.method(), request.uri().path());
+    match authorize(&state, request.headers(), usage).await {
+        Ok(Admitted { ctx, hourly, prompt }) => {
             request.extensions_mut().insert(ctx);
             let mut response = next.run(request).await;
             if let Some(quota) = hourly {
                 quota.write_headers(response.headers_mut());
             }
+            if let Some(prompt) = prompt {
+                prompt.write_headers(response.headers_mut());
+            }
             response
         }
-        Err(Rejected { error, hourly }) => {
+        Err(Rejected { error, hourly, prompt }) => {
             let mut response = error.into_response();
             if let Some(quota) = hourly {
                 quota.write_headers(response.headers_mut());
+            }
+            if let Some(prompt) = prompt {
+                prompt.write_headers(response.headers_mut());
             }
             response
         }
@@ -737,7 +1042,7 @@ mod tests {
         AuthContext {
             account_id: "acct_test".into(),
             key_id: "key_test".into(),
-            plan: "free".into(),
+            plan: Plan::Free,
             status: "active".into(),
             trial_ends_at: None,
             monthly_request_limit: None,
@@ -746,6 +1051,8 @@ mod tests {
             grace_ends_at: None,
             max_tenants: None,
             rate_limit_per_sec: None,
+            burst_per_sec: None,
+            read_rate_limit_per_sec: None,
             usage_hour: hour_start(now),
             hourly_usage_at_lookup: 0,
             usage_month: month_start(now),
@@ -873,5 +1180,37 @@ mod tests {
         assert_eq!(bearer_token(&headers), Some("abc"));
         headers.insert(header::AUTHORIZATION, "Basic abc".parse().unwrap());
         assert_eq!(bearer_token(&headers), None);
+    }
+
+    #[test]
+    fn bursts_are_capped_per_second_and_by_the_burst_budget() {
+        // Normal rate 1/s, burst 10/s: at most 10 in a second, and a budget
+        // that refills at 1/s and holds BURST_SECONDS of bursting.
+        let buckets = action_buckets(Some(1), Some(10));
+        assert_eq!(buckets.len(), 2);
+        assert_eq!(buckets[1].capacity, BURST_SECONDS * 9.0);
+        let limiter = RateLimiter::default();
+        let allowed = (0..15).filter(|_| limiter.take_all("acct", &buckets, 1.0, false).is_ok()).count();
+        assert_eq!(allowed, 10, "at most the burst in any one second");
+        assert_eq!(limiter.take_all("acct", &buckets, 1.0, false).unwrap_err().bucket, 0, "the burst refused it");
+
+        // Once the burst budget is spent, that budget refuses, and finishing
+        // a charge may borrow down to minus its size, and no further.
+        let tight = [Bucket { per_sec: 1_000.0, capacity: 1_000.0 }, Bucket { per_sec: 0.001, capacity: 3.0 }];
+        let limiter = RateLimiter::default();
+        for _ in 0..3 {
+            limiter.take_all("acct", &tight, 1.0, false).unwrap();
+        }
+        assert_eq!(limiter.take_all("acct", &tight, 1.0, false).unwrap_err().bucket, 1);
+        for _ in 0..3 {
+            limiter.take_all("acct", &tight, 1.0, true).expect("finishing may borrow");
+        }
+        assert!(limiter.take_all("acct", &tight, 1.0, true).is_err(), "but not past minus the capacity");
+
+        // The free plan has a burst but no normal rate; a custom account may
+        // have neither.
+        assert_eq!(action_buckets(None, Some(5)).len(), 1);
+        assert_eq!(action_buckets(Some(2), None)[0].capacity, 2.0);
+        assert!(action_buckets(None, None).is_empty());
     }
 }
