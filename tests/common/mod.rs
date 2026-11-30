@@ -10,6 +10,8 @@
 //! database that isn't on this machine.
 #![allow(dead_code)]
 
+pub mod fake_stripe;
+
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -143,6 +145,14 @@ impl TestApp {
         Self::spawn_state(account, auth_cache_ttl, None).await
     }
 
+    /// An account on a server that bills through `billing` (a fake Stripe),
+    /// with no auth cache.
+    pub async fn spawn_with_billing(account: NewAccount, billing: backend::billing::Billing) -> Self {
+        let pool = test_pool().await;
+        let state = AppState::with_auth_cache_ttl(pool.clone(), Duration::ZERO).with_billing(billing);
+        Self::spawn_on(state, account).await
+    }
+
     async fn spawn_state(
         account: NewAccount,
         auth_cache_ttl: Duration,
@@ -153,6 +163,11 @@ impl TestApp {
         if let Some(caps) = import_caps {
             state = state.with_import_caps(caps);
         }
+        Self::spawn_on(state, account).await
+    }
+
+    async fn spawn_on(state: AppState, account: NewAccount) -> Self {
+        let pool = state.pool.clone();
         let account = accounts::create_account(&pool, &account).await.expect("create account");
         let key = accounts::issue_key(&pool, &account.id, Some("integration test")).await.expect("issue key");
         let router = router(state.clone());

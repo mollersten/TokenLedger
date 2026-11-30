@@ -2,6 +2,7 @@
 
 pub mod accounts;
 pub mod auth;
+pub mod billing;
 pub mod config;
 pub mod error;
 pub mod gate;
@@ -11,6 +12,8 @@ pub mod ledger;
 pub mod models;
 pub mod reaper;
 pub mod routes;
+pub mod stripe;
+pub mod traffic;
 
 use std::{sync::Arc, time::Duration};
 
@@ -33,8 +36,12 @@ pub struct AppState {
     /// Reads per second.
     pub read_limiter: Arc<auth::RateLimiter>,
     pub usage: Arc<auth::UsageMeter>,
+    /// Per-second traffic history, for the plan after a trial.
+    pub traffic: Arc<traffic::TrafficMeter>,
     pub gates: Arc<gate::Gates>,
     pub import_caps: import::ImportCaps,
+    /// Stripe billing and the card link; `None` when not configured.
+    pub billing: Option<Arc<billing::Billing>>,
 }
 
 impl AppState {
@@ -50,9 +57,16 @@ impl AppState {
             limiter: Arc::new(auth::RateLimiter::default()),
             read_limiter: Arc::new(auth::RateLimiter::default()),
             usage: Arc::new(auth::UsageMeter::default()),
+            traffic: Arc::new(traffic::TrafficMeter::default()),
             gates: Arc::new(gate::Gates::default()),
             import_caps: import::ImportCaps::default(),
+            billing: None,
         }
+    }
+
+    pub fn with_billing(mut self, billing: billing::Billing) -> Self {
+        self.billing = Some(Arc::new(billing));
+        self
     }
 
     pub fn with_import_caps(mut self, caps: import::ImportCaps) -> Self {

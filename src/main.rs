@@ -1,4 +1,4 @@
-use backend::{AppState, auth, config::Config, reaper};
+use backend::{AppState, auth, billing, config::Config, reaper};
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
@@ -20,9 +20,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "database connected and migrations applied"
     );
 
-    let state = AppState::with_auth_cache_ttl(pool.clone(), config.auth_cache_ttl).with_import_caps(config.import_caps);
+    let mut state =
+        AppState::with_auth_cache_ttl(pool.clone(), config.auth_cache_ttl).with_import_caps(config.import_caps);
+    match config.billing {
+        Some(billing_config) => {
+            tracing::info!(
+                mode = billing_config.stripe.mode(),
+                public_url = %billing_config.public_url,
+                "billing through Stripe"
+            );
+            state = state.with_billing(billing::Billing::new(billing_config));
+            if let Some(billing) = state.billing.clone() {
+                billing::check_prices_in_background(billing);
+            }
+        }
+        None => tracing::info!("billing off (no STRIPE_SECRET_KEY): no card link, so no trials"),
+    }
     let reaper = reaper::spawn(pool.clone(), config.reaper_interval);
-    let flusher = auth::spawn_usage_flusher(pool.clone(), state.usage.clone(), config.usage_flush_interval);
+    let flusher = auth::spawn_usage_flusher(
+        pool.clone(),
+        state.usage.clone(),
+        state.traffic.clone(),
+        config.usage_flush_interval,
+    );
+    let lifecycle = billing::spawn(state.clone(), config.billing_interval);
     let pruner = backend::idempotency::spawn_pruner(
         pool.clone(),
         config.idempotency_retention,
@@ -39,8 +60,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     reaper.abort();
     flusher.abort();
     pruner.abort();
+    lifecycle.abort();
     if let Err(err) = state.usage.flush(&pool).await {
         tracing::warn!(error = %err, "final usage flush failed");
+    }
+    // Every second so far counts, the current one included.
+    let after_now = chrono::Utc::now() + chrono::TimeDelta::seconds(1);
+    if let Err(err) = state.traffic.flush_at(&pool, after_now).await {
+        tracing::warn!(error = %err, "final traffic flush failed");
     }
     Ok(())
 }

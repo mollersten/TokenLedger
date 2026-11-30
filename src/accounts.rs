@@ -8,7 +8,7 @@
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use sqlx::{PgPool, Postgres, QueryBuilder};
+use sqlx::{PgExecutor, PgPool, Postgres, QueryBuilder};
 use uuid::Uuid;
 
 pub const KEY_PREFIX: &str = "tl_live_";
@@ -17,6 +17,10 @@ pub const KEY_LEN: usize = KEY_PREFIX.len() + 64;
 
 /// A trial runs on the largest plan's limits (Scale) for this long.
 pub const TRIAL_DAYS: i64 = 7;
+
+/// The plans an account is moved to automatically when its trial ends (see
+/// [`crate::traffic::fitting_plan`]), smallest first.
+pub const BILLED_PLANS: [Plan; 3] = [Plan::Starter, Plan::Pro, Plan::Scale];
 
 pub const FREE_HOURLY_REQUESTS: i32 = 120;
 pub const FREE_GRACE_HOURLY_REQUESTS: i32 = 600;
@@ -108,6 +112,19 @@ impl Plan {
         }
     }
 
+    /// The plan's name in a sentence: "Starter", "Pro", "Scale", "Free",
+    /// "Trial", "Custom".
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Free => "Free",
+            Self::Starter => "Starter",
+            Self::Pro => "Pro",
+            Self::Scale => "Scale",
+            Self::Trial => "Trial",
+            Self::Paid => "Custom",
+        }
+    }
+
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "free" => Some(Self::Free),
@@ -137,6 +154,20 @@ impl Plan {
             burst_per_sec: Some(speed.map(|s| s.burst_per_sec)),
             read_rate_limit_per_sec: Some(speed.map(|s| s.reads_per_sec)),
         }
+    }
+}
+
+/// The billed plans and their prices, for messages: "Starter $19, Pro $97 or
+/// Scale $247 a month".
+pub fn price_list() -> String {
+    let priced: Vec<String> = BILLED_PLANS
+        .iter()
+        .map(|plan| format!("{} ${}", plan.title(), plan.price_per_month().unwrap_or_default()))
+        .collect();
+    match priced.split_last() {
+        Some((last, [])) => format!("{last} a month"),
+        Some((last, rest)) => format!("{} or {last} a month", rest.join(", ")),
+        None => String::new(),
     }
 }
 
@@ -186,7 +217,9 @@ pub struct NewAccount {
 
 impl NewAccount {
     /// An account on `plan` with that plan's default limits (and, for a
-    /// trial, a trial window of [`TRIAL_DAYS`]).
+    /// trial, a trial window of [`TRIAL_DAYS`]). A trial always has a card,
+    /// which a new account can't have yet: it starts in
+    /// [`crate::billing`] when a card is saved, so the admin CLI refuses it.
     pub fn on_plan(name: impl Into<String>, plan: Plan) -> Self {
         let limits = plan.default_limits();
         Self {
@@ -209,11 +242,6 @@ impl NewAccount {
         Self::on_plan(name, Plan::Free)
     }
 
-    /// A trial: [`TRIAL_DAYS`] on Scale's limits.
-    pub fn trial(name: impl Into<String>) -> Self {
-        Self::on_plan(name, Plan::Trial)
-    }
-
     /// A paid account without limits.
     pub fn unlimited(name: impl Into<String>) -> Self {
         Self::on_plan(name, Plan::Paid)
@@ -226,6 +254,7 @@ pub struct Account {
     pub name: String,
     pub plan: Plan,
     pub status: String,
+    pub trial_started_at: Option<DateTime<Utc>>,
     pub trial_ends_at: Option<DateTime<Utc>>,
     pub monthly_request_limit: Option<i64>,
     pub hourly_request_limit: Option<i32>,
@@ -239,12 +268,14 @@ pub struct Account {
     pub burst_per_sec: Option<i32>,
     /// Reads per second.
     pub read_rate_limit_per_sec: Option<i32>,
+    /// The account's part of its card link, `/billing/card/<card_token>`.
+    pub card_token: String,
     pub created_at: DateTime<Utc>,
 }
 
-const ACCOUNT_COLUMNS: &str = "id, name, plan, status, trial_ends_at, monthly_request_limit, \
+const ACCOUNT_COLUMNS: &str = "id, name, plan, status, trial_started_at, trial_ends_at, monthly_request_limit, \
      hourly_request_limit, grace_hourly_request_limit, grace_ends_at, \
-     max_tenants, rate_limit_per_sec, burst_per_sec, read_rate_limit_per_sec, created_at";
+     max_tenants, rate_limit_per_sec, burst_per_sec, read_rate_limit_per_sec, card_token, created_at";
 
 #[derive(Debug, Clone, sqlx::FromRow, Serialize)]
 pub struct AccountSummary {
@@ -303,8 +334,10 @@ pub async fn create_account(pool: &PgPool, new: &NewAccount) -> Result<Account, 
     sqlx::query_as::<_, Account>(&format!(
         "INSERT INTO accounts \
            (id, name, plan, trial_ends_at, monthly_request_limit, hourly_request_limit, \
-            grace_hourly_request_limit, max_tenants, rate_limit_per_sec, burst_per_sec, read_rate_limit_per_sec) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING {ACCOUNT_COLUMNS}"
+            grace_hourly_request_limit, max_tenants, rate_limit_per_sec, burst_per_sec, read_rate_limit_per_sec, \
+            trial_started_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, CASE WHEN $3 = 'trial' THEN NOW() END) \
+         RETURNING {ACCOUNT_COLUMNS}"
     ))
     .bind(random_id("acct"))
     .bind(&new.name)
@@ -372,7 +405,12 @@ pub async fn set_status(pool: &PgPool, account_id: &str, active: bool) -> Result
 /// with the plan's defaults, so an upgrade to paid lifts every limit (the
 /// hourly limit included) and a downgrade to free brings them back. Running
 /// servers apply the change within their auth cache TTL.
-pub async fn set_plan(pool: &PgPool, account_id: &str, plan: Plan, keep_limits: bool) -> Result<bool, sqlx::Error> {
+pub async fn set_plan<'e>(
+    executor: impl PgExecutor<'e>,
+    account_id: &str,
+    plan: Plan,
+    keep_limits: bool,
+) -> Result<bool, sqlx::Error> {
     let limits = if keep_limits { LimitChange::default() } else { plan.default_limits() };
     let mut qb = QueryBuilder::<Postgres>::new("UPDATE accounts SET updated_at = NOW(), plan = ");
     qb.push_bind(plan.as_str());
@@ -380,13 +418,33 @@ pub async fn set_plan(pool: &PgPool, account_id: &str, plan: Plan, keep_limits: 
     if plan == Plan::Trial {
         // A trial needs an end: give a fresh window unless one is still running.
         qb.push(
-            ", trial_ends_at = CASE WHEN trial_ends_at IS NULL OR trial_ends_at <= NOW() \
+            ", trial_started_at = CASE WHEN trial_ends_at IS NULL OR trial_ends_at <= NOW() \
+               THEN NOW() ELSE COALESCE(trial_started_at, NOW()) END, \
+               trial_ends_at = CASE WHEN trial_ends_at IS NULL OR trial_ends_at <= NOW() \
                THEN NOW() + make_interval(days => ",
         );
         qb.push_bind(TRIAL_DAYS as i32).push(") ELSE trial_ends_at END");
     }
     qb.push(" WHERE id = ").push_bind(account_id);
-    Ok(qb.build().execute(pool).await?.rows_affected() == 1)
+    Ok(qb.build().execute(executor).await?.rows_affected() == 1)
+}
+
+/// Move an account to the trial plan (with its limits) for the window from
+/// `started_at` to `ends_at`. A grace period still running ends: it was there
+/// to give the time to start the trial.
+pub async fn start_trial<'e>(
+    executor: impl PgExecutor<'e>,
+    account_id: &str,
+    started_at: DateTime<Utc>,
+    ends_at: DateTime<Utc>,
+) -> Result<bool, sqlx::Error> {
+    let mut qb = QueryBuilder::<Postgres>::new("UPDATE accounts SET updated_at = NOW(), plan = 'trial'");
+    push_limits(&mut qb, &Plan::Trial.default_limits());
+    qb.push(", trial_started_at = ").push_bind(started_at);
+    qb.push(", trial_ends_at = ").push_bind(ends_at);
+    qb.push(", grace_ends_at = CASE WHEN grace_ends_at > NOW() THEN NOW() ELSE grace_ends_at END");
+    qb.push(" WHERE id = ").push_bind(account_id);
+    Ok(qb.build().execute(executor).await?.rows_affected() == 1)
 }
 
 /// Called on the first request over the hourly limit: starts the grace
@@ -461,6 +519,19 @@ pub async fn extend_trial(
     .await
 }
 
+/// End a trial now: within a minute the account moves to the plan its
+/// traffic fits (see [`crate::billing`]). Returns false if it is not on one.
+pub async fn end_trial(pool: &PgPool, account_id: &str) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(
+        "UPDATE accounts SET trial_ends_at = LEAST(COALESCE(trial_ends_at, NOW()), NOW()), updated_at = NOW() \
+         WHERE id = $1 AND plan = 'trial'",
+    )
+    .bind(account_id)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() == 1)
+}
+
 pub async fn set_trial_end(
     pool: &PgPool,
     account_id: &str,
@@ -507,9 +578,10 @@ pub async fn set_limits(pool: &PgPool, account_id: &str, change: &LimitChange) -
 
 pub async fn list_accounts(pool: &PgPool) -> Result<Vec<AccountSummary>, sqlx::Error> {
     sqlx::query_as::<_, AccountSummary>(
-        "SELECT a.id, a.name, a.plan, a.status, a.trial_ends_at, a.monthly_request_limit, \
+        "SELECT a.id, a.name, a.plan, a.status, a.trial_started_at, a.trial_ends_at, a.monthly_request_limit, \
                 a.hourly_request_limit, a.grace_hourly_request_limit, a.grace_ends_at, \
-                a.max_tenants, a.rate_limit_per_sec, a.burst_per_sec, a.read_rate_limit_per_sec, a.created_at, \
+                a.max_tenants, a.rate_limit_per_sec, a.burst_per_sec, a.read_rate_limit_per_sec, a.card_token, \
+                a.created_at, \
                 (SELECT COUNT(*) FROM api_keys k WHERE k.account_id = a.id AND k.revoked_at IS NULL) AS active_keys, \
                 (SELECT COUNT(*) FROM wallets w WHERE w.account_id = a.id) AS tenants, \
                 COALESCE((SELECT u.request_count FROM account_usage u \

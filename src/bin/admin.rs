@@ -24,14 +24,17 @@
 
 use std::{collections::HashMap, io::IsTerminal, path::PathBuf, process::ExitCode};
 
-use backend::accounts::{self, Account, IssuedKey, LimitChange, NewAccount, Plan};
+use backend::{
+    accounts::{self, Account, IssuedKey, LimitChange, NewAccount, Plan},
+    billing, traffic,
+};
 use chrono::{DateTime, Duration, Utc};
 use rustyline::{DefaultEditor, error::ReadlineError};
 use sqlx::PgPool;
 
 const HELP: &str = "\
 Commands:
-  create-account --name NAME [--plan free|starter|pro|scale|trial|paid] [--trial-days N]
+  create-account --name NAME [--plan free|starter|pro|scale|paid]
                  [--monthly-actions N|unlimited] [--hourly-actions N|unlimited]
                  [--grace-hourly-actions N|unlimited] [--max-tenants N|unlimited]
                  [--rate-limit N|unlimited] [--burst N|unlimited]
@@ -43,12 +46,15 @@ Commands:
       1% of the time. A charge is one action, split between its reserve and
       its commit. --read-rate-limit is reads per second, a separate budget.
       Plans (actions/s normal, burst, reads/s):
-        free     120 actions/hour (600/hour for 24 h after the first time it
-                 goes over), burst 5, reads 10; no end date
+        free     (the default) 120 actions/hour (600/hour for 24 h after the
+                 first time it goes over), burst 5, reads 10; no end date and
+                 no card needed
         starter  $19:  2, burst 20, reads 50
         pro      $97:  25, burst 250, reads 250
         scale    $247: 300, burst 1000, reads 1000
-        trial    (the default) 7 days on scale's limits
+        trial    7 days on scale's limits. Always with a card: it starts
+                 when the owner saves one at the account's card link (see
+                 billing), so an account can't be created on it
         paid     custom: unlimited unless set
       Issues a first API key unless --no-key.
       (--monthly-requests, --hourly-requests and --grace-hourly-requests
@@ -63,9 +69,18 @@ Commands:
   suspend       --account ID
   activate      --account ID
   extend-trial  --account ID --days N
-  set-plan      --account ID --plan free|trial|paid [--keep-limits]
+  end-trial     --account ID
+      Ends the trial now: within a minute the server moves the account to
+      the plan its trial's traffic fits and bills it.
+  billing       --account ID
+      The account's card link, card, Stripe subscription and any payment
+      due; on a trial, the plan its traffic so far fits. The link uses
+      PUBLIC_BASE_URL (default https://tokenledger-api.fly.dev).
+  set-plan      --account ID --plan free|starter|pro|scale|trial|paid [--keep-limits] [--force]
       Applies the plan's limits (an upgrade to paid lifts them all) unless
-      --keep-limits.
+      --keep-limits. Doesn't touch Stripe, so it refuses an account Stripe
+      is billing (change or cancel the subscription there first) unless
+      --force. A trial needs a card on file.
   set-limits    --account ID [--monthly-actions N|unlimited]
                 [--hourly-actions N|unlimited] [--grace-hourly-actions N|unlimited]
                 [--max-tenants N|unlimited] [--rate-limit N|unlimited]
@@ -81,6 +96,9 @@ Commands:
 
 Changes reach running servers within their auth cache TTL (30 s default).
 Values with spaces need quotes: --name \"Acme AI\".";
+
+const NO_TRIAL_WITHOUT_A_CARD: &str = "A trial always has a card: it starts when the account's owner saves one \
+     at the account's card link (`billing --account ID` shows it). Put the account on free and send them the link.";
 
 const SHELL_HELP: &str = "In the shell: help, exit (or Ctrl-D). Ctrl-C clears the line.";
 
@@ -157,6 +175,9 @@ fn grace_state(a: &Account) -> String {
 
 fn print_limits(a: &Account) {
     if let Some(ends) = a.trial_ends_at {
+        if let Some(started) = a.trial_started_at {
+            println!("  trial started     {}", fmt_time(started));
+        }
         println!("  trial ends        {}", fmt_time(ends));
     }
     println!("  actions/month     {}", fmt_limit(a.monthly_request_limit));
@@ -385,12 +406,11 @@ async fn run(pool: &PgPool, command: &str, flags: &Flags) -> Result<(), String> 
     match command {
         "create-account" => {
             let name = flags.req("name")?;
-            let plan = plan_flag(flags.opt("plan").unwrap_or("trial"))?;
-            let mut new = NewAccount::on_plan(name, plan);
-            if let Some(days) = flags.opt("trial-days") {
-                let days: i64 = days.parse().map_err(|_| "--trial-days must be a number")?;
-                new.trial_ends_at = Some(Utc::now() + Duration::days(days));
+            let plan = plan_flag(flags.opt("plan").unwrap_or("free"))?;
+            if plan == Plan::Trial {
+                return Err(NO_TRIAL_WITHOUT_A_CARD.to_owned());
             }
+            let mut new = NewAccount::on_plan(name, plan);
             let change = limit_change(flags)?;
             if let Some(v) = change.monthly_request_limit {
                 new.monthly_request_limit = v;
@@ -497,10 +517,81 @@ async fn run(pool: &PgPool, command: &str, flags: &Flags) -> Result<(), String> 
             let ends = accounts::extend_trial(&pool, account_id, days).await.map_err(db)?.ok_or("account not found")?;
             println!("Trial for {account_id} now ends {}", ends.format("%Y-%m-%d %H:%M UTC"));
         }
+        "end-trial" => {
+            let account_id = flags.req("account")?;
+            found(accounts::end_trial(&pool, account_id).await.map_err(db)?, "account on a trial")?;
+            println!(
+                "The trial of {account_id} has ended: within a minute the server moves it to the plan its traffic \
+                 fits and bills it (free if it has no card)."
+            );
+        }
+        "billing" => {
+            let account_id = flags.req("account")?;
+            let a = accounts::get_account(&pool, account_id).await.map_err(db)?.ok_or("account not found")?;
+            let base = std::env::var("PUBLIC_BASE_URL").unwrap_or_else(|_| "https://tokenledger-api.fly.dev".to_owned());
+            println!("{account_id} ({}, plan {}):", a.name, a.plan);
+            println!("  card link         {}/billing/card/{}", base.trim_end_matches('/'), a.card_token);
+            let b = billing::account_billing(&pool, account_id).await.map_err(db)?;
+            let b = b.as_ref();
+            match b.and_then(|b| b.card_added_at) {
+                Some(at) => println!("  card              given {}", fmt_time(at)),
+                None => println!("  card              none"),
+            }
+            if let Some(email) = b.and_then(|b| b.email.as_deref()) {
+                println!("  email             {email}");
+            }
+            if let Some(customer) = b.and_then(|b| b.stripe_customer_id.as_deref()) {
+                println!("  stripe customer   {customer}");
+            }
+            if a.plan == Plan::Trial
+                && let Some(ends) = a.trial_ends_at
+            {
+                let starts = a.trial_started_at.unwrap_or(ends - Duration::days(accounts::TRIAL_DAYS));
+                let so_far = traffic::summary(&pool, account_id, starts, ends).await.map_err(db)?;
+                let plan = traffic::fitting_plan(&so_far);
+                let held_back: Vec<String> = accounts::BILLED_PLANS
+                    .iter()
+                    .map(|p| format!("{p} {}", so_far.held_back(*p)))
+                    .collect();
+                println!(
+                    "  after the trial   {plan} ({} actions, peak {}/s; actions each plan would have held back: {})",
+                    so_far.actions(),
+                    so_far.peak_actions_per_sec(),
+                    held_back.join(", ")
+                );
+            }
+            if let Some(plan) = b.and_then(|b| b.billed_plan) {
+                let since = b.and_then(|b| b.billing_started_at).map_or("not yet charged".to_owned(), fmt_time);
+                let sub = b.and_then(|b| b.subscription_id.as_deref()).unwrap_or("none");
+                println!("  billed            {plan} since {since}, subscription {sub}");
+            }
+            if let Some(due) = b.and_then(|b| b.payment_due_by) {
+                let invoice = b.and_then(|b| b.unpaid_invoice_id.as_deref()).map_or(String::new(), |i| format!(" (invoice {i})"));
+                println!("  payment due by    {}{invoice}; free after that", fmt_time(due));
+            }
+        }
         "set-plan" => {
             let account_id = flags.req("account")?;
             let plan = plan_flag(flags.req("plan")?)?;
             let keep_limits = flags.has("keep-limits");
+            let billed = billing::account_billing(&pool, account_id).await.map_err(db)?;
+            if plan == Plan::Trial && billed.as_ref().is_none_or(|b| b.payment_method_id.is_none()) {
+                return Err(format!("{account_id} has no card on file. {NO_TRIAL_WITHOUT_A_CARD}"));
+            }
+            if let Some(b) = billed.filter(|b| b.subscription_id.is_some() || b.payment_due_by.is_some())
+                && !flags.has("force")
+            {
+                let what = match (&b.subscription_id, b.billed_plan) {
+                    (Some(sub), Some(billed)) => format!("subscription {sub}, the {billed} plan"),
+                    (Some(sub), None) => format!("subscription {sub}"),
+                    (None, _) => "a payment is due".to_owned(),
+                };
+                return Err(format!(
+                    "{account_id} is billed through Stripe ({what}), and set-plan doesn't change that: Stripe would \
+                     keep charging for the old plan. Change or cancel the subscription in Stripe first, or pass \
+                     --force to change only TokenLedger's plan."
+                ));
+            }
             found(accounts::set_plan(&pool, account_id, plan, keep_limits).await.map_err(db)?, "account")?;
             let a = accounts::get_account(&pool, account_id).await.map_err(db)?.ok_or("account not found")?;
             println!(

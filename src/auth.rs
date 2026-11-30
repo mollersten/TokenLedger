@@ -7,8 +7,9 @@
 //! 2. The key's SHA-256 hash must match an unrevoked key (401). Lookups are
 //!    cached in memory for [`DEFAULT_AUTH_CACHE_TTL`], so revocations, status,
 //!    plan and limit changes take effect within that window.
-//! 3. The account must be active (403 `account_suspended`) and, on the trial
-//!    plan, inside its trial window (403 `trial_expired`).
+//! 3. The account must be active (403 `account_suspended`). A trial that has
+//!    ended keeps its limits until [`crate::billing`] moves the account to
+//!    its plan (within a minute or so).
 //! 4. Per-second limits, shared by all of the account's keys (429
 //!    `rate_limited`, with `Retry-After`), with separate budgets for writes
 //!    and reads:
@@ -46,7 +47,12 @@
 //!
 //! Actions are counted in memory and flushed to `account_hourly_usage` and
 //! `account_usage` in batches, so the hot path never writes a per-account
-//! row. Only accepted actions are counted.
+//! row. Only accepted actions are counted. Accepted requests are also
+//! recorded per second in [`TrafficMeter`], from which the plan after a
+//! trial is picked.
+//!
+//! Responses carry an upgrade notice ([`Prompt`]) when the account has
+//! outgrown its plan, is on a trial, or has a payment due.
 //!
 //! The rate limiter and the unflushed part of each count are per process:
 //! with N API instances, an account can burst up to N × its per-second rate,
@@ -71,8 +77,10 @@ use tokio::task::JoinHandle;
 
 use crate::{
     AppState,
-    accounts::{self, KEY_LEN, KEY_PREFIX, Plan, hash_secret},
+    accounts::{self, KEY_LEN, KEY_PREFIX, Plan, TRIAL_DAYS, hash_secret, price_list},
+    billing::Billing,
     error::ApiError,
+    traffic::{self, TrafficMeter},
 };
 
 pub const DEFAULT_AUTH_CACHE_TTL: Duration = Duration::from_secs(30);
@@ -86,6 +94,7 @@ pub struct AuthContext {
     pub key_id: String,
     pub plan: Plan,
     pub status: String,
+    pub trial_started_at: Option<DateTime<Utc>>,
     pub trial_ends_at: Option<DateTime<Utc>>,
     pub monthly_request_limit: Option<i64>,
     pub hourly_request_limit: Option<i32>,
@@ -98,6 +107,18 @@ pub struct AuthContext {
     pub burst_per_sec: Option<i32>,
     /// Reads per second.
     pub read_rate_limit_per_sec: Option<i32>,
+    /// The account's part of its card link (see [`Billing::card_url`]).
+    pub card_token: String,
+    /// Set while a charge has failed: a working card is needed by then.
+    pub payment_due_by: Option<DateTime<Utc>>,
+    /// A card is on file (see [`crate::billing`]). Every trial has one: it
+    /// starts when the card is saved. A trial from before that rule has none,
+    /// and moves to free when it ends.
+    pub has_card: bool,
+    /// On a trial: the plan its traffic so far fits, which it moves to when
+    /// the trial ends (as of the lookup).
+    #[sqlx(skip)]
+    pub plan_after_trial: Option<Plan>,
     /// Start of the clock hour the hourly figure below belongs to.
     pub usage_hour: DateTime<Utc>,
     /// Requests recorded in `account_hourly_usage` for that hour at lookup time.
@@ -173,14 +194,16 @@ impl AuthCache {
         }
 
         let now = Utc::now();
-        let ctx = sqlx::query_as::<_, AuthContext>(
-            "SELECT a.id AS account_id, k.id AS key_id, a.plan, a.status, a.trial_ends_at, \
+        let mut ctx = sqlx::query_as::<_, AuthContext>(
+            "SELECT a.id AS account_id, k.id AS key_id, a.plan, a.status, a.trial_started_at, a.trial_ends_at, \
                     a.monthly_request_limit, a.hourly_request_limit, a.grace_hourly_request_limit, \
                     a.grace_ends_at, a.max_tenants, a.rate_limit_per_sec, a.burst_per_sec, a.read_rate_limit_per_sec, \
+                    a.card_token, b.payment_due_by, COALESCE(b.payment_method_id IS NOT NULL, FALSE) AS has_card, \
                     $2::timestamptz AS usage_hour, COALESCE(h.request_count, 0) AS hourly_usage_at_lookup, \
                     $3::timestamptz AS usage_month, COALESCE(u.request_count, 0) AS monthly_usage_at_lookup \
              FROM api_keys k \
              JOIN accounts a ON a.id = k.account_id \
+             LEFT JOIN account_billing b ON b.account_id = a.id \
              LEFT JOIN account_hourly_usage h ON h.account_id = a.id AND h.hour_start = $2 \
              LEFT JOIN account_usage u ON u.account_id = a.id \
                                       AND u.period_start = ($3::timestamptz AT TIME ZONE 'UTC')::date \
@@ -190,8 +213,16 @@ impl AuthCache {
         .bind(hour_start(now))
         .bind(month_start(now))
         .fetch_optional(pool)
-        .await?
-        .map(Arc::new);
+        .await?;
+        if let Some(c) = ctx.as_mut()
+            && c.plan == Plan::Trial
+            && let Some(ends) = c.trial_ends_at
+        {
+            let starts = c.trial_started_at.unwrap_or(ends - TimeDelta::days(TRIAL_DAYS));
+            let so_far = traffic::summary(pool, &c.account_id, starts, ends).await?;
+            c.plan_after_trial = Some(traffic::fitting_plan(&so_far));
+        }
+        let ctx = ctx.map(Arc::new);
 
         if !self.ttl.is_zero() {
             let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
@@ -210,6 +241,13 @@ impl AuthCache {
             entries.insert(hash, (ctx.clone(), Instant::now()));
         }
         Ok(ctx)
+    }
+
+    /// Drop the account's cached keys, so its next request reads its plan
+    /// and limits afresh (after [`crate::billing`] changed them).
+    pub fn forget_account(&self, account_id: &str) {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        entries.retain(|_, (ctx, _)| ctx.as_ref().is_none_or(|c| c.account_id != account_id));
     }
 
     /// Record the result of [`accounts::start_grace`] in every cached key of
@@ -398,23 +436,31 @@ struct Counter {
     start: DateTime<Utc>,
     /// Total in the database as of the last flush (or the auth lookup).
     base: i64,
+    /// Being written by a flush that hasn't been answered yet. Still counted:
+    /// `base` doesn't include it until the answer arrives.
+    in_flight: i64,
     /// Counted here but not yet flushed.
     pending: i64,
 }
 
 impl Counter {
+    fn starting(start: DateTime<Utc>, base: i64) -> Self {
+        Self { start, base, in_flight: 0, pending: 0 }
+    }
+
     fn used(&self) -> i64 {
-        self.base + self.pending
+        self.base + self.in_flight + self.pending
     }
 
     /// Move on to the window starting at `start` if it is later, returning
-    /// the unflushed count of the window that ended.
+    /// the unflushed count of the window that ended. (A count in flight is
+    /// already being written; [`UsageMeter::settle`] keeps it if that fails.)
     fn advance(&mut self, start: DateTime<Utc>) -> Option<(DateTime<Utc>, i64)> {
         if start <= self.start {
             return None;
         }
         let ended = (self.pending > 0).then_some((self.start, self.pending));
-        *self = Self { start, base: 0, pending: 0 };
+        *self = Self::starting(start, 0);
         ended
     }
 }
@@ -511,11 +557,8 @@ impl UsageMeter {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let state = &mut *guard;
         if !state.accounts.contains_key(&ctx.account_id) {
-            let at_lookup = |start, lookup_start, count| Counter {
-                start,
-                base: if lookup_start == start { count } else { 0 },
-                pending: 0,
-            };
+            let at_lookup =
+                |start, lookup_start, count| Counter::starting(start, if lookup_start == start { count } else { 0 });
             state.accounts.insert(
                 ctx.account_id.clone(),
                 AccountUsage {
@@ -587,20 +630,8 @@ impl UsageMeter {
     }
 
     async fn flush_window(&self, pool: &PgPool, window: Window) -> Result<usize, sqlx::Error> {
-        let mut batch: Batch = {
-            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            let state = &mut *guard;
-            let mut batch = std::mem::take(state.ended(window));
-            for (account, usage) in state.accounts.iter_mut() {
-                let counter = usage.counter(window);
-                if counter.pending > 0 {
-                    batch.push((account.clone(), counter.start, counter.pending));
-                    counter.pending = 0;
-                }
-            }
-            batch
-        };
-        if batch.is_empty() {
+        let taken = self.take(window);
+        if taken.ended.is_empty() && taken.current.is_empty() {
             return Ok(0);
         }
         // One row per (account, window): a failed flush that straddled a
@@ -608,7 +639,7 @@ impl UsageMeter {
         // the upsert refuses to touch a row twice in one statement. Sorted
         // by key, which also keeps concurrent flushes from several instances
         // from deadlocking.
-        batch = merge_batch(batch);
+        let batch = merge_batch(taken.ended.iter().chain(&taken.current).cloned().collect());
 
         let result = sqlx::query_as::<_, (String, DateTime<Utc>, i64)>(window.upsert_sql())
             .bind(batch.iter().map(|b| b.0.clone()).collect::<Vec<_>>())
@@ -616,33 +647,86 @@ impl UsageMeter {
             .bind(batch.iter().map(|b| b.2).collect::<Vec<_>>())
             .fetch_all(pool)
             .await;
-
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let state = &mut *guard;
         match result {
-            Ok(rows) => {
-                for (account, start, total) in &rows {
-                    if let Some(usage) = state.accounts.get_mut(account) {
-                        let counter = usage.counter(window);
-                        if counter.start == *start {
-                            counter.base = *total;
-                        }
-                    }
-                }
-                Ok(rows.len())
+            Ok(totals) => {
+                self.settle(window, taken, Some(&totals));
+                Ok(totals.len())
             }
             Err(err) => {
-                // Put the counts back so the next flush retries them.
-                for (account, start, delta) in batch {
+                self.settle(window, taken, None);
+                Err(err)
+            }
+        }
+    }
+
+    /// Take the counts a flush of `window` writes. The current windows'
+    /// counts move to `in_flight`, so they keep counting against the limits
+    /// while the write is under way.
+    fn take(&self, window: Window) -> Taken {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = &mut *guard;
+        let ended = std::mem::take(state.ended(window));
+        let mut current = Batch::new();
+        for (account, usage) in state.accounts.iter_mut() {
+            let counter = usage.counter(window);
+            if counter.pending > 0 {
+                current.push((account.clone(), counter.start, counter.pending));
+                counter.in_flight += counter.pending;
+                counter.pending = 0;
+            }
+        }
+        Taken { ended, current }
+    }
+
+    /// Apply the answer to a flush: the database's new `totals`, or `None`
+    /// if the write failed, in which case the counts go back to be retried.
+    fn settle(&self, window: Window, taken: Taken, totals: Option<&[(String, DateTime<Utc>, i64)]>) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = &mut *guard;
+        let failed = totals.is_none();
+        for (account, start, delta) in taken.current {
+            match state.accounts.get_mut(&account).map(|u| u.counter(window)) {
+                Some(counter) if counter.start == start => {
+                    counter.in_flight = (counter.in_flight - delta).max(0);
+                    if failed {
+                        counter.pending += delta;
+                    }
+                }
+                // The window ended during the write.
+                _ if failed => state.ended(window).push((account, start, delta)),
+                _ => {}
+            }
+        }
+        match totals {
+            // Totals only grow, and an answer to an earlier flush (on
+            // shutdown, say) may arrive last: keep the largest.
+            Some(totals) => {
+                for (account, start, total) in totals {
+                    if let Some(counter) = state.accounts.get_mut(account).map(|u| u.counter(window))
+                        && counter.start == *start
+                    {
+                        counter.base = counter.base.max(*total);
+                    }
+                }
+            }
+            None => {
+                for (account, start, delta) in taken.ended {
                     match state.accounts.get_mut(&account).map(|u| u.counter(window)) {
                         Some(counter) if counter.start == start => counter.pending += delta,
                         _ => state.ended(window).push((account, start, delta)),
                     }
                 }
-                Err(err)
             }
         }
     }
+}
+
+/// The counts one flush writes.
+struct Taken {
+    /// From windows that have ended.
+    ended: Batch,
+    /// From the current windows, in flight until the write is answered.
+    current: Batch,
 }
 
 /// Sum the counts of entries for the same (account, window start), sorted.
@@ -654,7 +738,13 @@ fn merge_batch(batch: Batch) -> Batch {
     merged.into_iter().map(|((account, start), count)| (account, start, count)).collect()
 }
 
-pub fn spawn_usage_flusher(pool: PgPool, meter: Arc<UsageMeter>, interval: Duration) -> JoinHandle<()> {
+/// Flush the usage counts and the traffic history every `interval`.
+pub fn spawn_usage_flusher(
+    pool: PgPool,
+    meter: Arc<UsageMeter>,
+    traffic: Arc<TrafficMeter>,
+    interval: Duration,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -662,6 +752,9 @@ pub fn spawn_usage_flusher(pool: PgPool, meter: Arc<UsageMeter>, interval: Durat
             ticker.tick().await;
             if let Err(err) = meter.flush(&pool).await {
                 tracing::warn!(error = %err, "usage flush failed; will retry");
+            }
+            if let Err(err) = traffic.flush(&pool).await {
+                tracing::warn!(error = %err, "traffic flush failed; will retry");
             }
         }
     })
@@ -687,7 +780,8 @@ pub struct Rejected {
     pub error: ApiError,
     /// Sent as headers on hourly-limit rejections.
     pub hourly: Option<HourlyQuota>,
-    pub prompt: Option<Prompt>,
+    /// Boxed: rejections are the rare path, and keep `Result` small.
+    pub prompt: Option<Box<Prompt>>,
 }
 
 impl From<ApiError> for Rejected {
@@ -696,26 +790,61 @@ impl From<ApiError> for Rejected {
     }
 }
 
-/// The plan an account should move to, sent as `X-Upgrade-To` while its
-/// grace period runs and whenever its plan's limits refuse a request (with
-/// `X-RateLimit-Grace-Ends` during the grace period).
+/// The plan an account should move to, sent as `X-Upgrade-To`:
+///
+/// - while its grace period runs, and whenever its plan's limits refuse a
+///   request (with `X-RateLimit-Grace-Ends` during the grace period): the next
+///   plan up. From free that is the trial, and with billing set up the
+///   response also carries `X-Card-Url`, where the account's owner gives a
+///   card to start it. A free account that has had its trial is pointed to
+///   Starter instead: its card moves it to the plan its traffic fits;
+/// - on a trial, always: the plan its traffic so far fits, which it moves to
+///   when the trial ends (`X-Trial-Ends`). (A trial from before trials needed
+///   a card has none, and says `free`: that's where it moves.)
+/// - while a payment is due, always: the plan being paid for, with the card
+///   link and `X-Payment-Due-By`.
 pub const HEADER_UPGRADE_TO: &str = "x-upgrade-to";
+/// Where the account's owner gives a card (see [`crate::billing`]).
+pub const HEADER_CARD_URL: &str = "x-card-url";
+/// When the trial ends, as Unix seconds.
+pub const HEADER_TRIAL_ENDS: &str = "x-trial-ends";
+/// When the account moves to free unless a working card is given, as Unix
+/// seconds.
+pub const HEADER_PAYMENT_DUE_BY: &str = "x-payment-due-by";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Prompt {
     pub upgrade_to: Plan,
     pub grace_ends_at: Option<DateTime<Utc>>,
+    pub card_url: Option<String>,
+    pub trial_ends_at: Option<DateTime<Utc>>,
+    pub payment_due_by: Option<DateTime<Utc>>,
 }
 
 impl Prompt {
-    /// The prompt for `ctx` now: always while its grace period runs, and on
-    /// a refusal by its plan's limits when `refused`.
-    fn for_account(ctx: &AuthContext, now: DateTime<Utc>, refused: bool) -> Option<Self> {
+    /// The prompt for `ctx` now: always while a payment is due, on a trial,
+    /// and while its grace period runs; and on a refusal by its plan's limits
+    /// when `refused`.
+    pub fn for_account(ctx: &AuthContext, now: DateTime<Utc>, refused: bool, billing: Option<&Billing>) -> Option<Self> {
+        let card_url = || billing.map(|b| b.card_url(&ctx.card_token));
+        let none = |upgrade_to| Self { upgrade_to, grace_ends_at: None, card_url: None, trial_ends_at: None, payment_due_by: None };
+        if let Some(due) = ctx.payment_due_by {
+            return Some(Self { card_url: card_url(), payment_due_by: Some(due), ..none(ctx.plan) });
+        }
+        if ctx.plan == Plan::Trial {
+            let after = if ctx.has_card { ctx.plan_after_trial.unwrap_or(Plan::Starter) } else { Plan::Free };
+            return Some(Self { trial_ends_at: ctx.trial_ends_at, ..none(after) });
+        }
         let grace_ends_at = ctx.grace_ends_at.filter(|ends| now < *ends);
         if grace_ends_at.is_none() && !refused {
             return None;
         }
-        ctx.plan.next().map(|upgrade_to| Self { upgrade_to, grace_ends_at })
+        let upgrade_to = match ctx.plan {
+            Plan::Free if ctx.trial_started_at.is_some() => Plan::Starter,
+            plan => plan.next()?,
+        };
+        let card_url = if ctx.plan == Plan::Free { card_url() } else { None };
+        Some(Self { grace_ends_at, card_url, ..none(upgrade_to) })
     }
 
     fn write_headers(&self, headers: &mut HeaderMap) {
@@ -725,16 +854,56 @@ impl Prompt {
         {
             headers.insert(HeaderName::from_static(HEADER_GRACE_ENDS), HeaderValue::from(ends.timestamp()));
         }
+        if let Some(url) = &self.card_url
+            && let Ok(value) = HeaderValue::from_str(url)
+        {
+            headers.insert(HeaderName::from_static(HEADER_CARD_URL), value);
+        }
+        if let Some(ends) = self.trial_ends_at {
+            headers.insert(HeaderName::from_static(HEADER_TRIAL_ENDS), HeaderValue::from(ends.timestamp()));
+        }
+        if let Some(due) = self.payment_due_by {
+            headers.insert(HeaderName::from_static(HEADER_PAYMENT_DUE_BY), HeaderValue::from(due.timestamp()));
+        }
     }
 
     /// One sentence for error messages.
-    fn sentence(&self) -> String {
+    pub fn sentence(&self) -> String {
         let plan = self.upgrade_to;
+        let at_link = self.card_url.as_ref().map_or(String::new(), |url| format!(" at {url}"));
+        if let Some(due) = self.payment_due_by {
+            return format!(
+                "the last payment for the {plan} plan failed: give a working card{at_link} by {} to keep it \
+                 (after that the account moves to the free plan)",
+                due.to_rfc3339()
+            );
+        }
+        if let Some(ends) = self.trial_ends_at {
+            let ends = ends.to_rfc3339();
+            let price = plan.price_per_month().map_or(String::new(), |p| format!(" (${p} a month)"));
+            return match plan {
+                Plan::Free => format!(
+                    "the free trial ends at {ends}; with no card on file, the account then moves to the free plan"
+                ),
+                _ => format!(
+                    "the free trial ends at {ends}; at its traffic so far the account then moves to the {plan} \
+                     plan{price}"
+                ),
+            };
+        }
         let speed = plan.speed();
         match (plan, plan.price_per_month(), speed) {
-            (Plan::Trial, _, _) => format!(
-                "start the {}-day free trial of the Scale plan for more",
-                accounts::TRIAL_DAYS
+            (Plan::Trial, _, _) if self.card_url.is_some() => format!(
+                "give a card{at_link} to start the {TRIAL_DAYS}-day free trial of the Scale plan: nothing is charged \
+                 for {TRIAL_DAYS} days, then the account moves to the plan its traffic fits ({})",
+                price_list()
+            ),
+            (Plan::Trial, _, _) => format!("start the {TRIAL_DAYS}-day free trial of the Scale plan for more"),
+            // From free, after its trial.
+            (_, _, _) if self.card_url.is_some() => format!(
+                "give a card{at_link} to move to the plan the account's last {TRIAL_DAYS} days of traffic fit, \
+                 billed monthly ({})",
+                price_list()
             ),
             (Plan::Paid, _, _) => "contact us about a custom plan for more".to_owned(),
             (_, Some(price), Some(speed)) => format!(
@@ -816,6 +985,16 @@ impl Usage {
     pub fn is_action(self) -> bool {
         matches!(self, Self::Grant | Self::Reserve)
     }
+
+    /// What the request costs against the per-second action limits, in
+    /// halves of an action (0: not limited as an action).
+    pub fn half_actions(self) -> u64 {
+        match self {
+            Self::Grant | Self::Write => 2,
+            Self::Reserve | Self::Finish => 1,
+            Self::Setup | Self::Read => 0,
+        }
+    }
 }
 
 /// Which per-second limit refused a request, and the seconds until it would
@@ -841,12 +1020,10 @@ fn per_second(state: &AppState, ctx: &AuthContext, usage: Usage, in_grace: bool)
             .take_all(&ctx.account_id, &[Bucket::per_second(reads)], 1.0, false)
             .map_err(|short| Throttle::Reads(short.retry_after));
     }
-    let (cost, may_borrow) = match usage {
-        Usage::Grant | Usage::Write => (1.0, false),
-        Usage::Reserve => (0.5, false),
-        Usage::Finish => (0.5, true),
-        Usage::Setup | Usage::Read => return Ok(()),
-    };
+    if usage.half_actions() == 0 {
+        return Ok(());
+    }
+    let (cost, may_borrow) = (usage.half_actions() as f64 / 2.0, usage == Usage::Finish);
     let mut buckets = action_buckets(ctx.rate_limit_per_sec, ctx.burst_per_sec);
     if in_grace {
         buckets.truncate(1);
@@ -903,16 +1080,7 @@ pub async fn authorize(state: &AppState, headers: &HeaderMap, usage: Usage) -> R
         return Err(ApiError::forbidden("account_suspended", "this account is suspended").into());
     }
     let now = Utc::now();
-    if ctx.plan == Plan::Trial
-        && let Some(ends) = ctx.trial_ends_at
-        && ends <= now
-    {
-        return Err(ApiError::forbidden(
-            "trial_expired",
-            format!("the free trial ended at {}", ends.to_rfc3339()),
-        )
-        .into());
-    }
+    let billing = state.billing.as_deref();
     if usage == Usage::Setup {
         return Ok(Admitted { ctx, hourly: None, prompt: None });
     }
@@ -937,13 +1105,14 @@ pub async fn authorize(state: &AppState, headers: &HeaderMap, usage: Usage) -> R
         throttled = per_second(state, &ctx, usage, in_grace(&ctx));
     }
     if let Err(throttle) = throttled {
-        let prompt = Prompt::for_account(&ctx, now, !matches!(throttle, Throttle::Reads(_)));
+        let prompt = Prompt::for_account(&ctx, now, !matches!(throttle, Throttle::Reads(_)), billing);
         let error = throttle_error(&ctx, throttle, prompt.as_ref());
-        return Err(Rejected { error, hourly: None, prompt });
+        return Err(Rejected { error, hourly: None, prompt: prompt.map(Box::new) });
     }
     if !usage.is_action() {
+        state.traffic.record(&ctx.account_id, usage, now);
         let hourly = state.usage.peek(&ctx, now);
-        let prompt = Prompt::for_account(&ctx, now, false);
+        let prompt = Prompt::for_account(&ctx, now, false, billing);
         return Ok(Admitted { ctx, hourly, prompt });
     }
 
@@ -966,26 +1135,27 @@ pub async fn authorize(state: &AppState, headers: &HeaderMap, usage: Usage) -> R
 
     match outcome {
         Ok(hourly) => {
-            let prompt = Prompt::for_account(&ctx, now, false);
+            state.traffic.record(&ctx.account_id, usage, now);
+            let prompt = Prompt::for_account(&ctx, now, false, billing);
             Ok(Admitted { ctx, hourly, prompt })
         }
         Err(Refusal::Hourly(quota)) => {
-            let prompt = Prompt::for_account(&ctx, now, true);
+            let prompt = Prompt::for_account(&ctx, now, true, billing);
             let mut error = hourly_limit_error(&ctx, quota, now);
             if let (ApiError::TooManyRequests { message, .. }, Some(prompt)) = (&mut error, prompt.as_ref()) {
                 message.push_str(&format!("; {}", prompt.sentence()));
             }
-            Err(Rejected { error, hourly: Some(quota), prompt })
+            Err(Rejected { error, hourly: Some(quota), prompt: prompt.map(Box::new) })
         }
         Err(Refusal::Monthly(limit)) => {
-            let prompt = Prompt::for_account(&ctx, now, true);
-            let then = prompt.map_or(String::new(), |p| format!("; {}", p.sentence()));
+            let prompt = Prompt::for_account(&ctx, now, true, billing);
+            let then = prompt.as_ref().map_or(String::new(), |p| format!("; {}", p.sentence()));
             let error = ApiError::too_many_requests(
                 "monthly_quota_exceeded",
                 format!("this account has used all {limit} actions (grants and charges) for this month{then}"),
                 Some(seconds_until(next_month(month_start(now)), now)),
             );
-            Err(Rejected { error, hourly: None, prompt })
+            Err(Rejected { error, hourly: None, prompt: prompt.map(Box::new) })
         }
         // `record_grace` sets either an end time or no grace limit, so a
         // second request to start the grace period cannot happen.
@@ -1044,6 +1214,7 @@ mod tests {
             key_id: "key_test".into(),
             plan: Plan::Free,
             status: "active".into(),
+            trial_started_at: None,
             trial_ends_at: None,
             monthly_request_limit: None,
             hourly_request_limit: Some(3),
@@ -1053,6 +1224,10 @@ mod tests {
             rate_limit_per_sec: None,
             burst_per_sec: None,
             read_rate_limit_per_sec: None,
+            card_token: "0123456789abcdef0123456789abcdef".into(),
+            payment_due_by: None,
+            has_card: false,
+            plan_after_trial: None,
             usage_hour: hour_start(now),
             hourly_usage_at_lookup: 0,
             usage_month: month_start(now),
@@ -1158,6 +1333,57 @@ mod tests {
         assert_eq!(state.accounts["acct_test"].month.pending, 4);
     }
 
+    #[test]
+    fn counts_being_flushed_still_count() {
+        let meter = UsageMeter::default();
+        let ctx = free_ctx(at(10, 0));
+        assert_eq!(admit(&meter, &ctx, at(10, 1), 3), [Ok(2), Ok(1), Ok(0)]);
+        let refused = Err(Refusal::StartGrace);
+        assert_eq!(admit(&meter, &ctx, at(10, 1), 1), [refused]);
+
+        // While the write is under way, the limit still holds.
+        let taken = meter.take(Window::Hour);
+        assert_eq!(taken.current, [("acct_test".to_owned(), at(10, 0), 3)]);
+        assert_eq!(admit(&meter, &ctx, at(10, 2), 1), [refused]);
+        // And after it, from the database's total.
+        meter.settle(Window::Hour, taken, Some(&[("acct_test".to_owned(), at(10, 0), 3)]));
+        assert_eq!(admit(&meter, &ctx, at(10, 2), 1), [refused]);
+        let hour = |meter: &UsageMeter| {
+            let state = meter.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let c = state.accounts["acct_test"].hour;
+            (c.base, c.in_flight, c.pending)
+        };
+        assert_eq!(hour(&meter), (3, 0, 0));
+
+        // A failed write puts the counts back, still counted.
+        let meter = UsageMeter::default();
+        assert_eq!(admit(&meter, &ctx, at(10, 1), 2), [Ok(2), Ok(1)]);
+        let taken = meter.take(Window::Hour);
+        meter.settle(Window::Hour, taken, None);
+        assert_eq!(hour(&meter), (0, 0, 2));
+        assert_eq!(admit(&meter, &ctx, at(10, 1), 2), [Ok(0), refused]);
+
+        // An earlier flush answered last doesn't lower the total.
+        let meter = UsageMeter::default();
+        admit(&meter, &ctx, at(10, 1), 1);
+        let first = meter.take(Window::Hour);
+        admit(&meter, &ctx, at(10, 1), 1);
+        let second = meter.take(Window::Hour);
+        meter.settle(Window::Hour, second, Some(&[("acct_test".to_owned(), at(10, 0), 2)]));
+        meter.settle(Window::Hour, first, Some(&[("acct_test".to_owned(), at(10, 0), 1)]));
+        assert_eq!(hour(&meter), (2, 0, 0));
+
+        // A write that fails after the hour ended is kept for that hour.
+        let meter = UsageMeter::default();
+        admit(&meter, &ctx, at(10, 59), 2);
+        let taken = meter.take(Window::Hour);
+        assert!(meter.try_count(&ctx, at(11, 0)).is_ok());
+        meter.settle(Window::Hour, taken, None);
+        let state = meter.state.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(state.ended_hours, [("acct_test".to_owned(), at(10, 0), 2)]);
+        assert_eq!(state.accounts["acct_test"].hour.used(), 1, "the new hour has only its own action");
+    }
+
     fn admit_unlimited(meter: &UsageMeter, ctx: &AuthContext, now: DateTime<Utc>, n: usize) {
         for _ in 0..n {
             assert_eq!(meter.try_count(ctx, now), Ok(None));
@@ -1171,6 +1397,68 @@ mod tests {
         assert_eq!(allowed, 5);
         assert_eq!(limiter.check("acct", 5), Err(1));
         assert!(limiter.check("other", 5).is_ok(), "buckets are per account");
+    }
+
+    fn billing() -> Billing {
+        use crate::stripe::{Prices, StripeConfig};
+        Billing::new(crate::billing::BillingConfig {
+            public_url: "https://api.example.test/".into(),
+            stripe: StripeConfig {
+                api_base: "http://127.0.0.1:9".into(),
+                secret_key: "sk_test_unit".into(),
+                webhook_secret: "whsec_unit".into(),
+                prices: Prices { starter: "price_a".into(), pro: "price_b".into(), scale: "price_c".into() },
+            },
+        })
+    }
+
+    #[test]
+    fn upgrade_notices() {
+        let now = at(10, 0);
+        let billing = billing();
+        let card = "https://api.example.test/billing/card/0123456789abcdef0123456789abcdef";
+        let mut ctx = free_ctx(now);
+        assert_eq!(Prompt::for_account(&ctx, now, false, Some(&billing)), None, "within the plan");
+
+        // Free in its grace period: the trial, and where to give a card.
+        ctx.grace_ends_at = Some(now + TimeDelta::hours(24));
+        let p = Prompt::for_account(&ctx, now, false, Some(&billing)).unwrap();
+        assert_eq!((p.upgrade_to, p.card_url.as_deref(), p.grace_ends_at), (Plan::Trial, Some(card), ctx.grace_ends_at));
+        assert!(p.sentence().starts_with(&format!("give a card at {card} to start the 7-day free trial")));
+        assert_eq!(Prompt::for_account(&ctx, now, false, None).unwrap().card_url, None, "no billing, no link");
+
+        // Free after its trial: a card moves it to its plan.
+        ctx.grace_ends_at = Some(now - TimeDelta::hours(1));
+        ctx.trial_started_at = Some(now - TimeDelta::days(30));
+        assert_eq!(Prompt::for_account(&ctx, now, false, Some(&billing)), None);
+        let p = Prompt::for_account(&ctx, now, true, Some(&billing)).unwrap();
+        assert_eq!((p.upgrade_to, p.card_url.as_deref()), (Plan::Starter, Some(card)));
+        assert!(p.sentence().contains("last 7 days of traffic"), "{}", p.sentence());
+
+        // On a trial, which always has a card: the plan it heads for and when.
+        ctx.plan = Plan::Trial;
+        ctx.has_card = true;
+        ctx.trial_ends_at = Some(now + TimeDelta::days(3));
+        ctx.plan_after_trial = Some(Plan::Pro);
+        let p = Prompt::for_account(&ctx, now, false, Some(&billing)).unwrap();
+        assert_eq!((p.upgrade_to, p.trial_ends_at, p.card_url.as_deref()), (Plan::Pro, ctx.trial_ends_at, None));
+        assert!(p.sentence().contains("moves to the pro plan ($97 a month)"), "{}", p.sentence());
+
+        // A trial from before trials needed a card: it heads for free.
+        ctx.has_card = false;
+        let p = Prompt::for_account(&ctx, now, false, Some(&billing)).unwrap();
+        assert_eq!((p.upgrade_to, p.trial_ends_at, p.card_url.as_deref()), (Plan::Free, ctx.trial_ends_at, None));
+        assert!(p.sentence().ends_with("with no card on file, the account then moves to the free plan"), "{}", p.sentence());
+
+        // A payment due: always, with the link and the deadline.
+        ctx.plan = Plan::Pro;
+        ctx.payment_due_by = Some(now + TimeDelta::hours(48));
+        let p = Prompt::for_account(&ctx, now, false, Some(&billing)).unwrap();
+        assert_eq!((p.upgrade_to, p.payment_due_by, p.card_url.as_deref()), (Plan::Pro, ctx.payment_due_by, Some(card)));
+        let mut headers = HeaderMap::new();
+        p.write_headers(&mut headers);
+        assert_eq!(headers[HEADER_CARD_URL], card);
+        assert_eq!(headers[HEADER_PAYMENT_DUE_BY], (now + TimeDelta::hours(48)).timestamp().to_string().as_str());
     }
 
     #[test]

@@ -5,7 +5,10 @@ mod common;
 use std::{sync::Arc, time::Duration};
 
 use axum::http::{Method, StatusCode, header};
-use backend::accounts::{self, LimitChange, NewAccount};
+use backend::{
+    accounts::{self, LimitChange, NewAccount},
+    auth,
+};
 use chrono::Utc;
 use common::{TestApp, balances, new_key, post, reservation_id, send, test_pool, unique_tenant};
 use serde_json::json;
@@ -110,8 +113,17 @@ async fn revoked_keys_stop_working() {
 }
 
 #[tokio::test]
-async fn suspended_accounts_and_expired_trials_are_refused() {
-    let app = TestApp::spawn_full(NewAccount::trial("trial test"), Duration::ZERO).await;
+async fn suspended_accounts_are_refused_and_ended_trials_carry_on() {
+    let app = TestApp::spawn_full(NewAccount::on_plan("trial test", accounts::Plan::Trial), Duration::ZERO).await;
+    // Every trial has a card: it starts when one is saved (tests/billing.rs).
+    sqlx::query(
+        "INSERT INTO account_billing (account_id, stripe_customer_id, payment_method_id, card_added_at) \
+         VALUES ($1, 'cus_test', 'pm_test', NOW())",
+    )
+    .bind(&app.account_id)
+    .execute(&app.pool)
+    .await
+    .unwrap();
     let tenant = unique_tenant("cus_trial");
     app.grant(&tenant, 5).await;
 
@@ -121,23 +133,36 @@ async fn suspended_accounts_and_expired_trials_are_refused() {
     assert_eq!(res.body["error"], "account_suspended");
     accounts::set_status(&app.pool, &app.account_id, true).await.unwrap();
 
+    // An ended trial is never refused: it keeps its limits until it moves
+    // to its plan, and says where it is heading.
     accounts::set_trial_end(&app.pool, &app.account_id, Some(Utc::now() - chrono::Duration::minutes(1)))
         .await
         .unwrap();
-    let res = app.get(&format!("/v1/tenants/{tenant}/wallet")).await;
-    assert_eq!(res.status, StatusCode::FORBIDDEN);
-    assert_eq!(res.body["error"], "trial_expired");
+    let wallet = format!("/v1/tenants/{tenant}/wallet");
+    let res = app.get(&wallet).await;
+    assert_eq!(res.status, StatusCode::OK);
+    assert_eq!(res.headers[auth::HEADER_UPGRADE_TO], "starter", "the plan its quiet traffic fits");
+    assert!(res.headers.contains_key(auth::HEADER_TRIAL_ENDS));
+    assert_eq!(app.grant_raw(&tenant, 5).await.status, StatusCode::OK);
+    // Billing is off here, so it waits on its trial's limits.
+    let stats = backend::billing::run_for_account(&app.state, &app.account_id).await.unwrap();
+    assert_eq!(stats, backend::billing::PassStats::default());
+    assert_eq!(accounts::get_account(&app.pool, &app.account_id).await.unwrap().unwrap().plan, accounts::Plan::Trial);
 
-    accounts::extend_trial(&app.pool, &app.account_id, 7).await.unwrap();
+    // A trial from before trials needed a card has none: it heads for free,
+    // and moves there.
+    sqlx::query("DELETE FROM account_billing WHERE account_id = $1").bind(&app.account_id).execute(&app.pool).await.unwrap();
+    assert_eq!(app.get(&wallet).await.headers[auth::HEADER_UPGRADE_TO], "free");
+    let stats = backend::billing::run_for_account(&app.state, &app.account_id).await.unwrap();
+    assert_eq!(stats.trials_to_free, 1);
+    let account = accounts::get_account(&app.pool, &app.account_id).await.unwrap().unwrap();
+    assert_eq!((account.plan, account.hourly_request_limit), (accounts::Plan::Free, Some(120)));
     assert_eq!(app.grant_raw(&tenant, 5).await.status, StatusCode::OK);
 
     // Converting to paid removes the trial window entirely.
-    accounts::set_trial_end(&app.pool, &app.account_id, Some(Utc::now() - chrono::Duration::minutes(1)))
-        .await
-        .unwrap();
     accounts::set_plan(&app.pool, &app.account_id, accounts::Plan::Paid, false).await.unwrap();
     assert_eq!(app.grant_raw(&tenant, 5).await.status, StatusCode::OK);
-    assert_eq!(app.balances(&tenant).await, (15, 0));
+    assert_eq!(app.balances(&tenant).await, (20, 0));
 }
 
 #[tokio::test]

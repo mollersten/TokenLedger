@@ -42,6 +42,8 @@ pub fn router(state: AppState) -> Router {
         .route_layer(middleware::from_fn_with_state(state.clone(), auth::require_api_key));
     Router::new()
         .merge(v1)
+        // The card link and Stripe's webhook: no API key (a browser, Stripe).
+        .merge(crate::billing::routes())
         // Readiness (can reach the database) vs. liveness (the process
         // answers): a database blip should not get every instance restarted.
         .route("/healthz", get(health))
