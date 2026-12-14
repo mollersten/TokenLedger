@@ -1,16 +1,27 @@
 # Fly.io deployment. Deploy with `fly deploy` from backend/.
 #
-# DATABASE_URL (Supabase session pooler) is a Fly secret, not set here, and
+# DATABASE_URL (Supabase direct connection) is a Fly secret, not set here, and
 # so are the Stripe settings (STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET,
 # STRIPE_PRICE_STARTER/PRO/SCALE, PUBLIC_BASE_URL; see .env.example). Without
 # STRIPE_SECRET_KEY billing is off.
 # The server applies pending migrations when it starts.
 #
-# Keep ONE machine: the Supabase session pooler allows 15 connections and the
-# server opens up to DATABASE_MAX_CONNECTIONS (10). With one machine a deploy
-# stops the old server before the new one starts, which a migration that
-# drops a column needs. Before adding machines, lower
-# DATABASE_MAX_CONNECTIONS so all of them fit under 15.
+# DATABASE_URL is Supabase's direct connection (db.<ref>.supabase.co, IPv6
+# only, which Fly machines can reach), not the session pooler, which caps
+# clients at 15 sessions. The database itself allows 60 connections: 3 are
+# reserved for superusers and Supabase's own services hold about 5 (check
+# pg_stat_activity). The admin CLI still connects through the pooler, which
+# holds a backend connection per open session out of the same 60. That leaves
+# room for DATABASE_MAX_CONNECTIONS = 35 below, with a margin.
+#
+# Keep ONE machine, for two reasons:
+# - Connections: a second machine would need its own 35. Before adding
+#   machines, lower DATABASE_MAX_CONNECTIONS so all of them together stay
+#   at about 35.
+# - Migrations: the rolling strategy below updates the one machine in place,
+#   stopping the old server before the new one starts. So two servers never
+#   hold connections at once, and a migration that drops a column never runs
+#   under the old binary.
 
 app = "tokenledger-api"
 primary_region = "lhr" # London, next to Supabase in eu-west-1 (Ireland)
@@ -20,10 +31,13 @@ kill_timeout = "30s" # in-flight requests finish, then usage counts are flushed
 [build]
   dockerfile = "Dockerfile"
 
+[deploy]
+  strategy = "rolling" # see the note at the top: never two servers at once
+
 [env]
   BIND_ADDR = "0.0.0.0:8080"
   RUST_LOG = "info"
-  DATABASE_MAX_CONNECTIONS = "10"
+  DATABASE_MAX_CONNECTIONS = "35"
 
 [http_service]
   internal_port = 8080
