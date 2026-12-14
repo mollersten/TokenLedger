@@ -170,6 +170,12 @@ async fn end_trial(app: &TestApp) -> PassStats {
     billing::run_for_account(&app.state, &app.account_id).await.unwrap()
 }
 
+/// An invoice id of its own: the tests share a database, and a paid invoice
+/// is remembered (stripe_events) across runs.
+fn invoice_id(name: &str) -> String {
+    format!("in_{name}_{}", Uuid::new_v4().simple())
+}
+
 fn close_to(t: Option<DateTime<Utc>>, expected: DateTime<Utc>) -> bool {
     t.is_some_and(|t| (t - expected).num_seconds().abs() < 60)
 }
@@ -214,7 +220,10 @@ async fn the_grace_period_hands_out_a_card_link_to_a_checkout_page() {
     assert_eq!(sessions.len(), 1);
     let form = &sessions[0].form;
     assert_eq!((form["mode"].as_str(), form["currency"].as_str()), ("setup", "usd"));
-    assert_eq!(form["payment_method_types[0]"], "card", "cards only");
+    assert_eq!(form["allowed_payment_method_types[0]"], "card", "cards only");
+    assert!(!form.contains_key("payment_method_types[0]"), "removed in API version 2026-09-30");
+    let all = fake.state.lock().unwrap().requests.clone();
+    assert!(all.iter().all(|r| r.stripe_version.as_deref() == Some(stripe::API_VERSION)), "every request pins the API version");
     assert_eq!(form["client_reference_id"], app.account_id);
     assert_eq!(form["success_url"], format!("{card_url}/done"));
     assert_eq!(form["cancel_url"], format!("{card_url}/cancelled"));
@@ -365,6 +374,11 @@ async fn a_declined_first_charge_leaves_48_hours_to_give_a_working_card() {
         row.payment_due_by.unwrap().timestamp()
     );
 
+    // Back from Checkout before the webhook: it says the payment is coming,
+    // not that it failed.
+    let (_, _, body) = browse(&app, &format!("/billing/card/{token}/done")).await;
+    assert!(body.contains("the payment that failed is tried with it"), "{body}");
+
     // Another declined card changes nothing; a working one is charged at once.
     give_card_again(&app, &fake, &customer, DECLINED_CARD).await;
     assert!(billing_row(&app).await.payment_due_by.is_some());
@@ -415,34 +429,35 @@ async fn failed_renewals_are_paid_with_the_next_card_or_end_on_free() {
     let sub = billing_row(&app).await.subscription_id.unwrap();
 
     // A renewal fails: 48 hours, and the new card pays that invoice.
-    let failed = event("invoice.payment_failed", json!({ "id": "in_renewal", "customer": customer, "subscription": sub }));
+    let (renewal, next, last) = (invoice_id("renewal"), invoice_id("next"), invoice_id("last"));
+    let failed = event("invoice.payment_failed", json!({ "id": renewal, "customer": customer, "subscription": sub }));
     assert_eq!(webhook(&app, &failed).await, StatusCode::OK);
     let row = billing_row(&app).await;
     assert!(close_to(row.payment_due_by, Utc::now() + TimeDelta::hours(48)));
-    assert_eq!(row.unpaid_invoice_id.as_deref(), Some("in_renewal"));
+    assert_eq!(row.unpaid_invoice_id.as_deref(), Some(renewal.as_str()));
     let res = app.grant_raw(&unique_tenant("cus_renew"), 1).await;
     assert!(header(&res, HEADER_PAYMENT_DUE_BY).is_some());
     give_card_again(&app, &fake, &customer, GOOD_CARD).await;
-    let paid = fake.requests(Method::POST, "/v1/invoices/in_renewal/pay");
+    let paid = fake.requests(Method::POST, &format!("/v1/invoices/{renewal}/pay"));
     assert_eq!(paid.len(), 1);
     assert_eq!(paid[0].form["payment_method"], GOOD_CARD);
     assert_eq!(billing_row(&app).await.payment_due_by, None);
 
     // Stripe's own retry going through clears it too.
-    let failed = event("invoice.payment_failed", json!({ "id": "in_next", "customer": customer, "subscription": sub }));
+    let failed = event("invoice.payment_failed", json!({ "id": next, "customer": customer, "subscription": sub }));
     webhook(&app, &failed).await;
     assert!(billing_row(&app).await.payment_due_by.is_some());
-    webhook(&app, &event("invoice.paid", json!({ "id": "in_next", "customer": customer }))).await;
+    webhook(&app, &event("invoice.paid", json!({ "id": next, "customer": customer }))).await;
     assert_eq!(billing_row(&app).await.payment_due_by, None);
     // A failure for it sent again late (events come in any order) is
     // ignored: that invoice is paid.
-    let late = event("invoice.payment_failed", json!({ "id": "in_next", "customer": customer, "subscription": sub }));
+    let late = event("invoice.payment_failed", json!({ "id": next, "customer": customer, "subscription": sub }));
     assert_eq!(webhook(&app, &late).await, StatusCode::OK);
     assert_eq!(billing_row(&app).await.payment_due_by, None);
 
     // Unpaid past the 48 hours: the subscription is cancelled and the
     // account moves to free.
-    webhook(&app, &event("invoice.payment_failed", json!({ "id": "in_last", "customer": customer }))).await;
+    webhook(&app, &event("invoice.payment_failed", json!({ "id": last, "customer": customer }))).await;
     sqlx::query("UPDATE account_billing SET payment_due_by = NOW() - INTERVAL '1 minute' WHERE account_id = $1")
         .bind(&app.account_id)
         .execute(&app.pool)
@@ -527,16 +542,17 @@ async fn a_card_for_an_invoice_stripe_has_settled_is_kept() {
     let (app, customer) = on_trial(&fake, GOOD_CARD).await;
     end_trial(&app).await;
     let sub = billing_row(&app).await.subscription_id.unwrap();
-    let failed = event("invoice.payment_failed", json!({ "id": "in_settled", "customer": customer, "subscription": sub }));
+    let settled = invoice_id("settled");
+    let failed = event("invoice.payment_failed", json!({ "id": settled, "customer": customer, "subscription": sub }));
     webhook(&app, &failed).await;
     // Stripe's own retry paid it before the new card arrived: paying it
     // again is refused, but the card is kept and the event handled.
-    fake.settle_invoice("in_settled");
+    fake.settle_invoice(&settled);
     let other_card = "pm_card_mastercard";
     give_card_again(&app, &fake, &customer, other_card).await;
     assert_eq!(billing_row(&app).await.payment_method_id.as_deref(), Some(other_card));
     assert!(billing_row(&app).await.payment_due_by.is_some(), "until Stripe says it's paid");
-    webhook(&app, &event("invoice.paid", json!({ "id": "in_settled", "customer": customer }))).await;
+    webhook(&app, &event("invoice.paid", json!({ "id": settled, "customer": customer }))).await;
     assert_eq!(billing_row(&app).await.payment_due_by, None);
 }
 

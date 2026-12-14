@@ -20,6 +20,12 @@ use sha2::Sha256;
 use crate::accounts::{BILLED_PLANS, Plan};
 
 pub const DEFAULT_API_BASE: &str = "https://api.stripe.com";
+/// The Stripe API version every request is made with, so that the account's
+/// default version (which Stripe moves on) can't change what this client
+/// sends or gets back. Create the webhook endpoint with this `api_version`
+/// too ([`crate::billing`] logs a warning for an event in another version).
+/// Checked end to end against Stripe's test mode on 2026-12-12.
+pub const API_VERSION: &str = "2026-11-18.endive";
 /// A webhook whose signature is older (or newer) than this is refused, so a
 /// captured event cannot be replayed later.
 pub const WEBHOOK_TOLERANCE_SECS: i64 = 300;
@@ -141,7 +147,11 @@ impl Stripe {
         idempotency_key: Option<&str>,
     ) -> Result<Value, StripeError> {
         let url = format!("{}{path}", self.config.api_base.trim_end_matches('/'));
-        let mut request = self.http.request(method.clone(), &url).bearer_auth(&self.config.secret_key);
+        let mut request = self
+            .http
+            .request(method.clone(), &url)
+            .bearer_auth(&self.config.secret_key)
+            .header("Stripe-Version", API_VERSION);
         if method == Method::GET {
             request = request.query(form);
         } else if !form.is_empty() {
@@ -190,7 +200,7 @@ impl Stripe {
     ) -> Result<Checkout, StripeError> {
         let form = vec![
             ("mode", "setup".to_owned()),
-            ("payment_method_types[0]", "card".to_owned()),
+            ("allowed_payment_method_types[0]", "card".to_owned()),
             ("currency", "usd".to_owned()),
             ("customer", customer.to_owned()),
             ("client_reference_id", account_id.to_owned()),

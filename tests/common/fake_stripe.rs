@@ -32,6 +32,7 @@ pub struct Recorded {
     pub path: String,
     pub form: HashMap<String, String>,
     pub idempotency_key: Option<String>,
+    pub stripe_version: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -137,7 +138,14 @@ async fn handle(
     };
     let idempotency_key = headers.get("idempotency-key").and_then(|v| v.to_str().ok()).map(str::to_owned);
     let mut s = state.lock().unwrap();
-    s.requests.push(Recorded { method: method.clone(), path: path.clone(), form: form.clone(), idempotency_key: idempotency_key.clone() });
+    let stripe_version = headers.get("stripe-version").and_then(|v| v.to_str().ok()).map(str::to_owned);
+    s.requests.push(Recorded {
+        method: method.clone(),
+        path: path.clone(),
+        form: form.clone(),
+        idempotency_key: idempotency_key.clone(),
+        stripe_version,
+    });
     if let Some(key) = &idempotency_key
         && let Some(stored) = s.idempotent.get(key)
     {
@@ -298,7 +306,10 @@ impl FakeStripe {
 
     /// A subscription made outside this server (or an earlier attempt).
     pub fn add_subscription(&self, customer: &str, price: &str, status: &'static str) -> String {
-        let id = format!("sub_old_{}", self.state.lock().unwrap().subscriptions.len());
+        let id = {
+            let s = self.state.lock().unwrap();
+            format!("sub_old{}{}", s.run, s.subscriptions.len())
+        };
         let sub = FakeSubscription { id: id.clone(), customer: customer.to_owned(), price: price.to_owned(), status };
         self.state.lock().unwrap().subscriptions.push(sub);
         id

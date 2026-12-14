@@ -318,9 +318,11 @@ async fn card_page(State(state): State<AppState>, Path((token, which)): Path<(St
                      trial of the Scale plan. Nothing is charged before the trial ends."
                 ),
                 CardAccount { plan: Plan::Free, .. } => format!("Your card is being saved. {}", moves_now()),
+                // Stripe sends the owner here before its webhook arrives, so
+                // the payment may not have been tried yet.
                 CardAccount { payment_due_by: Some(due), .. } => format!(
-                    "Your card is saved, but the payment hasn't gone through yet. Give another card at {card_link} \
-                     before {}, or the account moves to the free plan.",
+                    "Your card is saved, and the payment that failed is tried with it. If it doesn't go through, \
+                     give another card at {card_link} before {}, or the account moves to the free plan.",
                     date(due)
                 ),
                 // A free account that has had its trial is given one that
@@ -386,6 +388,11 @@ async fn webhook(State(state): State<AppState>, headers: HeaderMap, body: Bytes)
 pub async fn handle_event(pool: &PgPool, billing: &Billing, event: &Value) -> Result<Option<String>, BillingError> {
     let (Some(id), Some(kind)) = (event["id"].as_str(), event["type"].as_str()) else { return Ok(None) };
     let object = &event["data"]["object"];
+    if let Some(version) = event["api_version"].as_str()
+        && version != stripe::API_VERSION
+    {
+        tracing::warn!(event = id, version, expected = stripe::API_VERSION, "webhook event in another Stripe API version");
+    }
     let mut tx = pool.begin().await?;
     let first_time = sqlx::query(
         "INSERT INTO stripe_events (id, event_type, object_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
