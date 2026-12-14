@@ -14,6 +14,16 @@ use sqlx::PgPool;
 use tokio::sync::Barrier;
 use uuid::Uuid;
 
+/// A reaper pass works through every overdue hold and bucket in the database,
+/// not just one test's. While one test's pass holds a wallet's lock (expiring
+/// its holds, say), another test's passes skip that wallet as busy, and a
+/// pass can expire a hold another test expects to find PENDING. The tests
+/// that run the reaper or leave holds overdue take this lock, so only one of
+/// them runs at a time. Tests in other files can't overlap these because
+/// `cargo test` runs test binaries one after another; a runner that runs them
+/// in parallel on the same database (nextest, say) would need more.
+static REAPER_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn release_returns_the_full_hold() {
     let app = TestApp::spawn().await;
@@ -164,6 +174,7 @@ async fn duplicate_queued_behind_lock_replays_via_gate() {
 
 #[tokio::test]
 async fn overdue_reservation_is_expired_lazily_on_commit() {
+    let _reaper = REAPER_TESTS.lock().await;
     let app = TestApp::spawn().await;
     let tenant = unique_tenant("cus_lazy");
     app.grant(&tenant, 40).await;
@@ -182,6 +193,7 @@ async fn overdue_reservation_is_expired_lazily_on_commit() {
 
 #[tokio::test]
 async fn reaper_skips_busy_wallets_instead_of_waiting() {
+    let _reaper = REAPER_TESTS.lock().await;
     let app = TestApp::spawn().await;
     let tenant = unique_tenant("cus_busy");
     app.grant(&tenant, 30).await;
@@ -256,6 +268,7 @@ async fn count_where(pool: &PgPool, table: &str, condition: &str, account_id: &s
 /// broken wallet's reservations are due first and fill a whole batch.
 #[tokio::test]
 async fn reaper_expires_reservations_behind_a_failing_wallet() {
+    let _reaper = REAPER_TESTS.lock().await;
     let app = TestApp::spawn().await;
 
     // Broken wallet: a batch of 1-credit holds, then a 50-credit bucket.
@@ -329,12 +342,7 @@ async fn reaper_expires_reservations_behind_a_failing_wallet() {
         .execute(&app.pool)
         .await
         .unwrap();
-    for _ in 0..20 {
-        let _ = reaper::run_once(&app.pool, reaper::BATCH_SIZE).await;
-        if broken_pending().await == 0 {
-            break;
-        }
-    }
+    let repaired = common::reap_until(&app.pool, || async { broken_pending().await == 0 }).await;
 
     for pass in &passes {
         assert!(pass.is_ok(), "one failing wallet must not fail the pass: {passes:?}");
@@ -354,7 +362,8 @@ async fn reaper_expires_reservations_behind_a_failing_wallet() {
 
     // Once repaired, the reaper catches up: the bucket's 50 credits expire
     // and the 100 held come back.
-    assert_eq!(broken_pending().await, 0);
+    assert!(repaired.iter().all(Result::is_ok), "{repaired:?}");
+    assert_eq!(broken_pending().await, 0, "once repaired, its holds expire: {repaired:?}");
     assert_eq!(app.count_ledger(&broken, "EXPIRE").await, BATCH as i64);
     assert_eq!(app.wallet_state(&broken).await, (100, 0, 0));
     app.assert_ledger_reconciles(&broken).await;
@@ -365,6 +374,7 @@ async fn reaper_expires_reservations_behind_a_failing_wallet() {
 /// on its own and the due buckets behind it still expire.
 #[tokio::test]
 async fn reaper_expires_buckets_behind_a_failing_wallet() {
+    let _reaper = REAPER_TESTS.lock().await;
     let app = TestApp::spawn().await;
     let later = Utc::now() + ChronoDuration::hours(1);
 
@@ -412,12 +422,7 @@ async fn reaper_expires_buckets_behind_a_failing_wallet() {
         .execute(&app.pool)
         .await
         .unwrap();
-    for _ in 0..20 {
-        let _ = reaper::run_once(&app.pool, reaper::BATCH_SIZE).await;
-        if unsettled(&broken).await == 0 {
-            break;
-        }
-    }
+    let repaired = common::reap_until(&app.pool, || async { unsettled(&broken).await == 0 }).await;
 
     for pass in &passes {
         assert!(pass.is_ok(), "one failing wallet must not fail the pass: {passes:?}");
@@ -434,7 +439,8 @@ async fn reaper_expires_buckets_behind_a_failing_wallet() {
     assert_eq!(broken_unsettled, BATCH as i64);
     assert_eq!(broken_state, (100, 0, 100));
 
-    assert_eq!(unsettled(&broken).await, 0, "once repaired, the broken wallet's buckets expire");
+    assert!(repaired.iter().all(Result::is_ok), "{repaired:?}");
+    assert_eq!(unsettled(&broken).await, 0, "once repaired, its buckets expire: {repaired:?}");
     assert_eq!(app.count_ledger(&broken, "CREDIT_EXPIRE").await, BATCH as i64);
     assert_eq!(app.wallet_state(&broken).await, (0, 0, 0));
     app.assert_ledger_reconciles(&broken).await;

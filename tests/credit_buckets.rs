@@ -152,14 +152,11 @@ async fn reaper_expires_due_buckets() {
                 .unwrap()
         }
     };
-    // Other tests' buckets may be due too, so drain until ours are done.
-    for _ in 0..20 {
-        reaper::run_once(&app.pool, reaper::BATCH_SIZE).await.unwrap();
-        if settled(bucket).await && settled(emptied).await {
-            break;
-        }
-    }
-    assert!(settled(bucket).await && settled(emptied).await, "both due buckets settle");
+    // Other tests' buckets may be due too, and another test's pass may hold
+    // this wallet for a moment, so drain until ours are done.
+    let passes = common::reap_until(&app.pool, || async { settled(bucket).await && settled(emptied).await }).await;
+    assert!(passes.iter().all(Result::is_ok), "{passes:?}");
+    assert!(settled(bucket).await && settled(emptied).await, "both due buckets settle: {passes:?}");
     assert_eq!(app.bucket_remaining(bucket).await, 0);
     assert_eq!(app.wallet_state(&tenant).await, (5, 0, 0));
     // Only the bucket that still had credits gets a CREDIT_EXPIRE entry.

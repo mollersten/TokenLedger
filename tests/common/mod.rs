@@ -23,7 +23,9 @@ use axum::{
 use backend::{
     AppState,
     accounts::{self, NewAccount},
-    auth, router,
+    auth,
+    error::ApiError,
+    reaper, router,
 };
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
@@ -60,6 +62,26 @@ pub struct TestResponse {
     pub body: Value,
     pub headers: HeaderMap,
     pub replayed: bool,
+}
+
+/// Run reaper passes until `done` says so, pausing 50 ms between passes, for
+/// up to 5 s. A pass skips a wallet that another transaction holds, such as
+/// another test's pass expiring it, so a fixed number of back-to-back passes
+/// can all miss it. Returns every pass's result, for assertion messages.
+pub async fn reap_until<F, Fut>(pool: &PgPool, mut done: F) -> Vec<Result<reaper::ReapStats, ApiError>>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut passes = Vec::new();
+    loop {
+        passes.push(reaper::run_once(pool, reaper::BATCH_SIZE).await);
+        if done().await || tokio::time::Instant::now() >= deadline {
+            return passes;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 pub fn unique_tenant(prefix: &str) -> String {
