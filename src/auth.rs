@@ -77,7 +77,7 @@ use tokio::task::JoinHandle;
 
 use crate::{
     AppState,
-    accounts::{self, KEY_LEN, KEY_PREFIX, Plan, TRIAL_DAYS, hash_secret, price_list},
+    accounts::{self, KEY_LEN, KEY_PREFIX, Plan, TEST_KEY_PREFIX, TRIAL_DAYS, hash_secret, price_list},
     billing::Billing,
     error::ApiError,
     traffic::{self, TrafficMeter},
@@ -111,6 +111,9 @@ pub struct AuthContext {
     pub card_token: String,
     /// Set while a charge has failed: a working card is needed by then.
     pub payment_due_by: Option<DateTime<Utc>>,
+    /// A test account (reached with a `tl_test_` key): never billed, never
+    /// prompted to upgrade.
+    pub is_test: bool,
     /// A card is on file (see [`crate::billing`]). Every trial has one: it
     /// starts when the card is saved. A trial from before that rule has none,
     /// and moves to free when it ends.
@@ -195,14 +198,18 @@ impl AuthCache {
 
         let now = Utc::now();
         let mut ctx = sqlx::query_as::<_, AuthContext>(
-            "SELECT a.id AS account_id, k.id AS key_id, a.plan, a.status, a.trial_started_at, a.trial_ends_at, \
+            "SELECT a.id AS account_id, k.id AS key_id, a.plan, \
+                    CASE WHEN live.status = 'suspended' THEN live.status ELSE a.status END AS status, \
+                    a.trial_started_at, a.trial_ends_at, \
                     a.monthly_request_limit, a.hourly_request_limit, a.grace_hourly_request_limit, \
                     a.grace_ends_at, a.max_tenants, a.rate_limit_per_sec, a.burst_per_sec, a.read_rate_limit_per_sec, \
                     a.card_token, b.payment_due_by, COALESCE(b.payment_method_id IS NOT NULL, FALSE) AS has_card, \
+                    (a.live_account_id IS NOT NULL) AS is_test, \
                     $2::timestamptz AS usage_hour, COALESCE(h.request_count, 0) AS hourly_usage_at_lookup, \
                     $3::timestamptz AS usage_month, COALESCE(u.request_count, 0) AS monthly_usage_at_lookup \
              FROM api_keys k \
              JOIN accounts a ON a.id = k.account_id \
+             LEFT JOIN accounts live ON live.id = a.live_account_id \
              LEFT JOIN account_billing b ON b.account_id = a.id \
              LEFT JOIN account_hourly_usage h ON h.account_id = a.id AND h.hour_start = $2 \
              LEFT JOIN account_usage u ON u.account_id = a.id \
@@ -826,6 +833,10 @@ impl Prompt {
     /// and while its grace period runs; and on a refusal by its plan's limits
     /// when `refused`.
     pub fn for_account(ctx: &AuthContext, now: DateTime<Utc>, refused: bool, billing: Option<&Billing>) -> Option<Self> {
+        // A test account has fixed limits and no plans to move to.
+        if ctx.is_test {
+            return None;
+        }
         let card_url = || billing.map(|b| b.card_url(&ctx.card_token));
         let none = |upgrade_to| Self { upgrade_to, grace_ends_at: None, card_url: None, trial_ends_at: None, payment_due_by: None };
         if let Some(due) = ctx.payment_due_by {
@@ -930,6 +941,10 @@ fn hourly_limit_error(ctx: &AuthContext, quota: HourlyQuota, now: DateTime<Utc>)
     let plan = &ctx.plan;
     let limit = quota.limit;
     let message = match (quota.grace_ends_at, ctx.grace_ends_at) {
+        _ if ctx.is_test => format!(
+            "test keys allow {limit} actions (grants and charges) per hour; the limit resets at the start of \
+             the next hour"
+        ),
         (Some(ends), _) => format!(
             "this account has used all {limit} actions (grants and charges) for this hour allowed during its \
              grace period, which ends at {}; upgrade the plan to remove the limit",
@@ -952,7 +967,7 @@ fn hourly_limit_error(ctx: &AuthContext, quota: HourlyQuota, now: DateTime<Utc>)
 /// | `Grant` | 1 action | 1 action |
 /// | `Reserve` (starts a charge) | ½ action | 1 action |
 /// | `Finish` (commit, release) | ½ action, may borrow | not counted |
-/// | `Write` (settings) | 1 action | not counted |
+/// | `Write` (settings, refunds) | 1 action | not counted |
 /// | `Read` (wallet, settings) | 1 read | not counted |
 /// | `Setup` (import) | not limited | not counted |
 ///
@@ -1071,7 +1086,7 @@ pub async fn authorize(state: &AppState, headers: &HeaderMap, usage: Usage) -> R
         )
     })?;
     let invalid = || ApiError::unauthorized("invalid_api_key", "the API key is invalid or has been revoked");
-    if token.len() != KEY_LEN || !token.starts_with(KEY_PREFIX) {
+    if token.len() != KEY_LEN || !(token.starts_with(KEY_PREFIX) || token.starts_with(TEST_KEY_PREFIX)) {
         return Err(invalid().into());
     }
     let mut ctx = state.auth.resolve(&state.pool, token).await?.ok_or_else(invalid)?;
@@ -1226,6 +1241,7 @@ mod tests {
             read_rate_limit_per_sec: None,
             card_token: "0123456789abcdef0123456789abcdef".into(),
             payment_due_by: None,
+            is_test: false,
             has_card: false,
             plan_after_trial: None,
             usage_hour: hour_start(now),

@@ -62,6 +62,9 @@ pub struct Reservation {
     /// The item (`items.id`) this reservation pays for, when it is charged
     /// once per item.
     pub item_id: Option<i64>,
+    /// Credits given back by refunds of this charge so far (at most
+    /// `committed_amount`).
+    pub refunded_credits: i64,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -113,7 +116,7 @@ pub const RESERVATION_COLUMNS: &str = "id, account_id, tenant_id, feature, reser
                                                    'expires_at', b.expires_at) ORDER BY b.expires_at, b.id) \
                FROM reservations_credit_buckets h JOIN credit_buckets b ON b.id = h.bucket_id \
                WHERE h.reservation_id = reservations.id), '[]'::jsonb) AS bucket_holds, \
-     item_id, created_at, updated_at";
+     item_id, refunded_credits, created_at, updated_at";
 /// Ledger entry columns as `l`, with the reservation (`r`) joined for the
 /// feature and the bucket parts gathered from `ledger_entries_credit_buckets`.
 pub const LEDGER_COLUMNS: &str = "l.id, l.tenant_id, l.reservation_id, l.bucket_id, l.entry_type, \
@@ -152,6 +155,8 @@ pub enum EntryType {
     Release,
     Expire,
     CreditExpire,
+    /// Credits given back for a committed charge (see [`RefundRequest`]).
+    Refund,
 }
 
 impl EntryType {
@@ -165,6 +170,7 @@ impl EntryType {
             Self::Release => "RELEASE",
             Self::Expire => "EXPIRE",
             Self::CreditExpire => "CREDIT_EXPIRE",
+            Self::Refund => "REFUND",
         }
     }
 }
@@ -234,6 +240,27 @@ pub struct ReleaseRequest {
     pub reservation_id: Uuid,
     #[serde(default)]
     pub reason: Option<String>,
+}
+
+/// Give back all or part of a committed charge. The credits return as
+/// permanent credits (the buckets that funded the charge may have expired
+/// since). `credits` defaults to everything not refunded yet.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RefundRequest {
+    pub tenant_id: String,
+    /// The charge: the reservation that was committed.
+    pub reservation_id: Uuid,
+    #[serde(default)]
+    pub credits: Option<i64>,
+    /// Also take back the item the charge paid for (a `chargeOnce` item), so
+    /// the next request for it is charged again.
+    #[serde(default)]
+    pub revoke_item: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub metadata: Option<Map<String, Value>>,
 }
 
 impl ReserveRequest {
@@ -356,6 +383,22 @@ impl ReleaseRequest {
     pub fn validate(&self) -> Result<(), ApiError> {
         validate_tenant_id(&self.tenant_id)?;
         validate_reason(self.reason.as_deref())
+    }
+}
+
+impl RefundRequest {
+    pub fn validate(&self) -> Result<(), ApiError> {
+        validate_tenant_id(&self.tenant_id)?;
+        if let Some(credits) = self.credits
+            && !(1..=MAX_CREDITS).contains(&credits)
+        {
+            return Err(ApiError::bad_request(
+                "invalid_credits",
+                format!("credits must be a whole number from 1 to {MAX_CREDITS}"),
+            ));
+        }
+        validate_reason(self.reason.as_deref())?;
+        validate_metadata(self.metadata.as_ref())
     }
 }
 

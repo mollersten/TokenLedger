@@ -22,7 +22,7 @@ use crate::{
     auth::{self, AuthContext},
     error::ApiError,
     idempotency, import, ledger,
-    models::{CommitRequest, GrantRequest, ReleaseRequest, ReserveRequest, validate_tenant_id},
+    models::{CommitRequest, GrantRequest, RefundRequest, ReleaseRequest, ReserveRequest, validate_tenant_id},
 };
 
 const RECENT_LEDGER_LIMIT: i64 = 20;
@@ -34,6 +34,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/credits/reserve", post(reserve))
         .route("/v1/credits/commit", post(commit))
         .route("/v1/credits/release", post(release))
+        .route("/v1/credits/refund", post(refund))
         // 100 tenants with 5 000 purchases and long keys can exceed axum's
         // 2 MB default; this is still bounded by the counts in `import::parse`.
         .route("/v1/import", post(import_tenants).layer(DefaultBodyLimit::max(IMPORT_BODY_LIMIT)))
@@ -63,6 +64,7 @@ enum Endpoint {
     Reserve,
     Commit,
     Release,
+    Refund,
 }
 
 impl Endpoint {
@@ -72,6 +74,7 @@ impl Endpoint {
             Self::Reserve => "reserve",
             Self::Commit => "commit",
             Self::Release => "release",
+            Self::Refund => "refund",
         }
     }
 
@@ -81,6 +84,7 @@ impl Endpoint {
             Self::Reserve => "/v1/credits/reserve",
             Self::Commit => "/v1/credits/commit",
             Self::Release => "/v1/credits/release",
+            Self::Refund => "/v1/credits/refund",
         }
     }
 }
@@ -90,6 +94,7 @@ enum Mutation {
     Reserve(ReserveRequest),
     Commit(CommitRequest),
     Release(ReleaseRequest),
+    Refund(RefundRequest),
 }
 
 fn parse_body<T: DeserializeOwned>(value: Value) -> Result<T, ApiError> {
@@ -103,12 +108,14 @@ impl Mutation {
             Endpoint::Reserve => Self::Reserve(parse_body(value)?),
             Endpoint::Commit => Self::Commit(parse_body(value)?),
             Endpoint::Release => Self::Release(parse_body(value)?),
+            Endpoint::Refund => Self::Refund(parse_body(value)?),
         };
         match &mutation {
             Self::Grant(r) => r.validate()?,
             Self::Reserve(r) => r.validate()?,
             Self::Commit(r) => r.validate()?,
             Self::Release(r) => r.validate()?,
+            Self::Refund(r) => r.validate()?,
         }
         Ok(mutation)
     }
@@ -119,6 +126,7 @@ impl Mutation {
             Self::Reserve(r) => &r.tenant_id,
             Self::Commit(r) => &r.tenant_id,
             Self::Release(r) => &r.tenant_id,
+            Self::Refund(r) => &r.tenant_id,
         }
     }
 }
@@ -202,6 +210,7 @@ async fn execute(
         Mutation::Reserve(req) => ledger::reserve(&mut tx, &mut op, req).await?,
         Mutation::Commit(req) => ledger::commit(&mut tx, &mut op, req).await?,
         Mutation::Release(req) => ledger::release(&mut tx, &mut op, req).await?,
+        Mutation::Refund(req) => ledger::refund(&mut tx, &mut op, req).await?,
     };
 
     op.record_idempotency(&key, endpoint.path(), &hash, &outcome);
@@ -251,6 +260,15 @@ async fn release(
     body: Bytes,
 ) -> Result<Response, ApiError> {
     execute(&state, &caller, &headers, &body, Endpoint::Release).await
+}
+
+async fn refund(
+    State(state): State<AppState>,
+    Extension(caller): Caller,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    execute(&state, &caller, &headers, &body, Endpoint::Refund).await
 }
 
 /// Move up to 100 tenants over from another billing system (see [`import`]).

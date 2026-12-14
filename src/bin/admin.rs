@@ -56,10 +56,14 @@ Commands:
                  when the owner saves one at the account's card link (see
                  billing), so an account can't be created on it
         paid     custom: unlimited unless set
-      Issues a first API key unless --no-key.
+      Issues a first API key and a first test key unless --no-key.
       (--monthly-requests, --hourly-requests and --grace-hourly-requests
       still work as the old names of the *-actions flags.)
-  create-key    --account ID [--label LABEL]
+  create-key    --account ID [--label LABEL] [--test]
+      With --test, a test key (tl_test_...): it belongs to the account's test
+      account (created on first use), whose customers and balances are
+      separate, never billed, with fixed limits (1000 actions/hour,
+      10 actions/s, 20 reads/s, 1000 customers).
   revoke-key    --key KEY_ID
   accounts
       Every account's id and name.
@@ -440,12 +444,33 @@ async fn run(pool: &PgPool, command: &str, flags: &Flags) -> Result<(), String> 
                 println!();
                 let key = accounts::issue_key(&pool, &account.id, flags.opt("key-label")).await.map_err(db)?;
                 print_key(&key);
+                // Every account starts with a test key too, for development
+                // and CI (see `create-key --test`).
+                println!();
+                let test = accounts::issue_test_key(&pool, &account.id, Some("test"))
+                    .await
+                    .map_err(db)?
+                    .ok_or("account not found")?;
+                print_key(&test);
             }
         }
         "create-key" => {
             let account_id = flags.req("account")?;
-            accounts::get_account(&pool, account_id).await.map_err(db)?.ok_or("account not found")?;
-            let key = accounts::issue_key(&pool, account_id, flags.opt("label")).await.map_err(db)?;
+            let account = accounts::get_account(&pool, account_id).await.map_err(db)?.ok_or("account not found")?;
+            let key = if flags.has("test") {
+                if account.live_account_id.is_some() {
+                    return Err("that is a test account: pass the real account's id".into());
+                }
+                accounts::issue_test_key(&pool, account_id, flags.opt("label"))
+                    .await
+                    .map_err(db)?
+                    .ok_or("account not found")?
+            } else {
+                if let Some(live) = &account.live_account_id {
+                    return Err(format!("that is the test account of {live}: use create-key --test --account {live}"));
+                }
+                accounts::issue_key(&pool, account_id, flags.opt("label")).await.map_err(db)?
+            };
             print_key(&key);
         }
         "revoke-key" => {

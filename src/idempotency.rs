@@ -153,11 +153,12 @@ fn check_reuse(stored: &StoredResponse, endpoint: &str, hash: &str) -> Result<()
     Ok(())
 }
 
-/// How long idempotency records are kept by default. A retry of the same
-/// request within this window replays its answer; after it, the request is
-/// decided afresh. Charging once per item does not depend on these records
+/// How long idempotency records are kept by default: 7 days, longer than
+/// payment providers retry a webhook (Stripe: up to 3 days). A retry of the
+/// same request within this window replays its answer; after it, the request
+/// is decided afresh. Charging once per item does not depend on these records
 /// (`wallets_items` does), so this never lets an item be charged twice.
-pub const DEFAULT_RETENTION: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+pub const DEFAULT_RETENTION: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
 /// How often the server prunes them.
 pub const PRUNE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(600);
 const PRUNE_BATCH: i64 = 5_000;

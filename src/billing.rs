@@ -187,7 +187,8 @@ async fn account_for_token(pool: &PgPool, token: &str) -> Result<Option<CardAcco
     sqlx::query_as(
         "SELECT a.id, a.name, a.plan, a.trial_started_at, a.trial_ends_at, \
                 b.card_added_at, b.billed_plan, b.payment_due_by \
-         FROM accounts a LEFT JOIN account_billing b ON b.account_id = a.id WHERE a.card_token = $1",
+         FROM accounts a LEFT JOIN account_billing b ON b.account_id = a.id \
+         WHERE a.card_token = $1 AND a.live_account_id IS NULL",
     )
     .bind(token)
     .fetch_optional(pool)

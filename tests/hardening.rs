@@ -131,21 +131,30 @@ async fn liveness_does_not_need_a_key_or_the_database() {
 async fn idempotency_records_older_than_the_retention_are_pruned() {
     let app = TestApp::spawn().await;
     let tenant = unique_tenant("cus_prune");
-    let (old_key, new_key_) = (new_key(), new_key());
-    app.post("/v1/credits/grant", &old_key, json!({ "tenant_id": tenant, "amount": 5 })).await;
-    app.post("/v1/credits/grant", &new_key_, json!({ "tenant_id": tenant, "amount": 5 })).await;
-    sqlx::query("UPDATE idempotency_keys SET created_at = NOW() - INTERVAL '25 hours' WHERE idempotency_key = $1")
-        .bind(&old_key)
-        .execute(&app.pool)
-        .await
-        .unwrap();
+    // Kept for 7 days by default, longer than payment providers retry a webhook.
+    assert_eq!(backend::idempotency::DEFAULT_RETENTION, std::time::Duration::from_secs(7 * 24 * 3600));
+    let (old_key, week_old_key, new_key_) = (new_key(), new_key(), new_key());
+    for key in [&old_key, &week_old_key, &new_key_] {
+        app.post("/v1/credits/grant", key, json!({ "tenant_id": tenant, "amount": 5 })).await;
+    }
+    for (key, age) in [(&old_key, "8 days"), (&week_old_key, "6 days")] {
+        sqlx::query("UPDATE idempotency_keys SET created_at = NOW() - $2::interval WHERE idempotency_key = $1")
+            .bind(key)
+            .bind(age)
+            .execute(&app.pool)
+            .await
+            .unwrap();
+    }
     backend::idempotency::prune(&app.pool, backend::idempotency::DEFAULT_RETENTION).await.unwrap();
-    let left: Vec<String> = sqlx::query_scalar("SELECT idempotency_key FROM idempotency_keys WHERE account_id = $1")
+    let mut left: Vec<String> = sqlx::query_scalar("SELECT idempotency_key FROM idempotency_keys WHERE account_id = $1")
         .bind(&app.account_id)
         .fetch_all(&app.pool)
         .await
         .unwrap();
-    assert_eq!(left, vec![new_key_]);
+    left.sort();
+    let mut expected = vec![week_old_key, new_key_];
+    expected.sort();
+    assert_eq!(left, expected);
 }
 
 #[tokio::test]

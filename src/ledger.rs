@@ -93,7 +93,7 @@ use crate::{
     error::ApiError,
     models::{
         BucketHold, CommitRequest, CreditBucket, EntryType, GrantRequest, LEDGER_COLUMNS, LedgerEntry, MAX_CREDITS,
-        Outcome, RESERVATION_COLUMNS, ReleaseRequest, Reservation, ReservationStatus, ReserveRequest,
+        Outcome, RESERVATION_COLUMNS, RefundRequest, ReleaseRequest, Reservation, ReservationStatus, ReserveRequest,
         WALLET_COLUMNS, Wallet,
     },
 };
@@ -1331,6 +1331,141 @@ pub async fn release(conn: &mut PgConnection, op: &mut Op, req: ReleaseRequest) 
         "status": ReservationStatus::Released.as_str(),
         "released_credits": held,
         "expired_credits": expired,
+        "available_credits": op.wallet.available_credits,
+        "reserved_credits": op.wallet.reserved_credits,
+        "expiring_credits": op.wallet.expiring_credits,
+    })))
+}
+
+/// Give back all or part of a committed charge (see [`RefundRequest`]).
+///
+/// The credits return as permanent credits: the buckets that funded the
+/// charge may have expired since, and a refund should not lapse. The total
+/// refunded never exceeds what the charge took (`committed_amount`), checked
+/// here under the wallet lock and backed by a CHECK constraint. With
+/// `revoke_item`, the item the charge paid for is no longer owned, so the next
+/// request for it is charged again.
+///
+/// The reservation and item writes run as their own statements inside the
+/// caller's transaction; if the idempotency gate in `flush` finds a duplicate,
+/// the caller rolls the whole transaction back.
+pub async fn refund(conn: &mut PgConnection, op: &mut Op, req: RefundRequest) -> Result<Outcome, ApiError> {
+    let Some(reservation) = read_reservation(conn, &op.wallet, req.reservation_id).await? else {
+        return Ok(reservation_not_found(req.reservation_id));
+    };
+    if reservation.status != ReservationStatus::Committed.as_str() {
+        return Ok(Outcome::new(
+            StatusCode::CONFLICT,
+            json!({
+                "error": "charge_not_refundable",
+                "reservation_id": reservation.id,
+                "status": reservation.status,
+                "message": format!("only a committed charge can be refunded; this one is {}", reservation.status),
+            }),
+        ));
+    }
+    let charged = reservation.committed_amount.unwrap_or(0);
+    let refundable = charged - reservation.refunded_credits;
+    let credits = req.credits.unwrap_or(refundable);
+    // Taking back the item of a charge that is already fully refunded gives
+    // back no credits: allowed, so the item can still be revoked afterwards.
+    let revoke_only = req.revoke_item && req.credits.is_none() && refundable == 0 && charged > 0;
+    if !revoke_only && (refundable <= 0 || credits > refundable || credits <= 0) {
+        return Ok(Outcome::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({
+                "error": "refund_exceeds_charge",
+                "reservation_id": reservation.id,
+                "charged_credits": charged,
+                "refunded_credits": reservation.refunded_credits,
+                "refundable_credits": refundable.max(0),
+                "message": format!(
+                    "this charge took {charged} credits and {} are already refunded, so at most {} can be refunded",
+                    reservation.refunded_credits,
+                    refundable.max(0)
+                ),
+            }),
+        ));
+    }
+    if req.revoke_item && reservation.item_id.is_none() {
+        return Err(ApiError::unprocessable(
+            "not_an_item_charge",
+            "revoke_item only applies to a charge that paid for an item (chargeOnce)",
+        ));
+    }
+    if op.wallet.available_credits.checked_add(credits).is_none_or(|total| total > MAX_CREDITS) {
+        return Ok(Outcome::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({
+                "error": "balance_overflow",
+                "message": "refund would overflow the wallet balance",
+                "available_credits": op.wallet.available_credits,
+            }),
+        ));
+    }
+
+    if credits > 0 {
+        let updated = sqlx::query(
+            "UPDATE reservations SET refunded_credits = refunded_credits + $2, updated_at = NOW() \
+             WHERE id = $1 AND status = 'COMMITTED' AND refunded_credits + $2 <= committed_amount",
+        )
+        .bind(reservation.id)
+        .bind(credits)
+        .execute(&mut *conn)
+        .await?;
+        if updated.rows_affected() != 1 {
+            // The wallet lock makes this unreachable; the CHECK constraint backs it.
+            return Err(ApiError::internal("refund lost its race on the reservation row"));
+        }
+    }
+    let item_revoked = if req.revoke_item {
+        sqlx::query("DELETE FROM wallets_items WHERE reservation_id = $1")
+            .bind(reservation.id)
+            .execute(&mut *conn)
+            .await?
+            .rows_affected()
+            > 0
+    } else {
+        false
+    };
+    if revoke_only && !item_revoked {
+        // Fully refunded, and the item is no longer this charge's to take back
+        // (revoked already, bought again, or past its retention): nothing to do.
+        return Ok(Outcome::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({
+                "error": "item_not_owned",
+                "reservation_id": reservation.id,
+                "message": "this charge is fully refunded and its item is no longer owned through it \
+                            (already revoked, bought again, or past its retention)",
+            }),
+        ));
+    }
+
+    let client_metadata = object(req.metadata);
+    let mut metadata = json!({ "reason": req.reason });
+    if client_metadata.as_object().is_some_and(|m| !m.is_empty()) {
+        metadata["metadata"] = client_metadata;
+    }
+    if item_revoked {
+        metadata["item_revoked"] = json!(true);
+    }
+    op.movement(Movement {
+        entry_type: EntryType::Refund,
+        delta_available: credits,
+        delta_reserved: 0,
+        reservation_id: Some(reservation.id),
+        bucket_id: None,
+        metadata,
+        parts: Vec::new(),
+    })?;
+
+    Ok(Outcome::ok(json!({
+        "reservation_id": reservation.id,
+        "refunded_credits": credits,
+        "total_refunded_credits": reservation.refunded_credits + credits,
+        "charged_credits": charged,
+        "item_revoked": item_revoked,
         "available_credits": op.wallet.available_credits,
         "reserved_credits": op.wallet.reserved_credits,
         "expiring_credits": op.wallet.expiring_credits,

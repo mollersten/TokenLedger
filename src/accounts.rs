@@ -12,8 +12,21 @@ use sqlx::{PgExecutor, PgPool, Postgres, QueryBuilder};
 use uuid::Uuid;
 
 pub const KEY_PREFIX: &str = "tl_live_";
-/// `tl_live_` + two simple UUIDs.
+/// The prefix of test keys, which belong to the account's test account (see
+/// [`issue_test_key`]). The same length as [`KEY_PREFIX`].
+pub const TEST_KEY_PREFIX: &str = "tl_test_";
+/// `tl_live_` (or `tl_test_`) + two simple UUIDs.
 pub const KEY_LEN: usize = KEY_PREFIX.len() + 64;
+// Key checks and the stored key prefix assume both prefixes are as long.
+const _: () = assert!(KEY_PREFIX.len() == TEST_KEY_PREFIX.len());
+
+/// A test account's fixed limits: enough to develop and run CI against, small
+/// enough that a runaway loop can't fill the database. No grace period: the
+/// burst equals the normal rate and there is no grace limit.
+pub const TEST_HOURLY_ACTIONS: i32 = 1_000;
+pub const TEST_ACTIONS_PER_SEC: i32 = 10;
+pub const TEST_READS_PER_SEC: i32 = 20;
+pub const TEST_MAX_TENANTS: i32 = 1_000;
 
 /// A trial runs on the largest plan's limits (Scale) for this long.
 pub const TRIAL_DAYS: i64 = 7;
@@ -270,12 +283,14 @@ pub struct Account {
     pub read_rate_limit_per_sec: Option<i32>,
     /// The account's part of its card link, `/billing/card/<card_token>`.
     pub card_token: String,
+    /// Set on a test account: the real account it belongs to.
+    pub live_account_id: Option<String>,
     pub created_at: DateTime<Utc>,
 }
 
 const ACCOUNT_COLUMNS: &str = "id, name, plan, status, trial_started_at, trial_ends_at, monthly_request_limit, \
      hourly_request_limit, grace_hourly_request_limit, grace_ends_at, \
-     max_tenants, rate_limit_per_sec, burst_per_sec, read_rate_limit_per_sec, card_token, created_at";
+     max_tenants, rate_limit_per_sec, burst_per_sec, read_rate_limit_per_sec, card_token, live_account_id, created_at";
 
 #[derive(Debug, Clone, sqlx::FromRow, Serialize)]
 pub struct AccountSummary {
@@ -319,7 +334,11 @@ pub struct LimitChange {
 }
 
 pub fn generate_secret() -> String {
-    format!("{KEY_PREFIX}{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+    secret_with_prefix(KEY_PREFIX)
+}
+
+fn secret_with_prefix(prefix: &str) -> String {
+    format!("{prefix}{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
 
 pub fn hash_secret(secret: &str) -> String {
@@ -366,7 +385,66 @@ pub async fn issue_key(
     account_id: &str,
     label: Option<&str>,
 ) -> Result<IssuedKey, sqlx::Error> {
-    let secret = generate_secret();
+    // A live key always belongs to a real account: a test account's keys are
+    // test keys (see `issue_test_key`).
+    let is_test: Option<bool> = sqlx::query_scalar("SELECT live_account_id IS NOT NULL FROM accounts WHERE id = $1")
+        .bind(account_id)
+        .fetch_optional(pool)
+        .await?;
+    if is_test == Some(true) {
+        return Err(sqlx::Error::Protocol(format!(
+            "{account_id} is a test account: issue test keys for its live account instead"
+        )));
+    }
+    insert_key(pool, account_id, label, generate_secret()).await
+}
+
+/// The test account of a real account, created on first use: same name with
+/// " (test)", the custom (paid) plan with the fixed test limits, never billed.
+/// `None` when `live_account_id` doesn't exist or is itself a test account.
+pub async fn test_account(pool: &PgPool, live_account_id: &str) -> Result<Option<Account>, sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO accounts \
+           (id, name, plan, hourly_request_limit, grace_hourly_request_limit, max_tenants, \
+            rate_limit_per_sec, burst_per_sec, read_rate_limit_per_sec, live_account_id, item_retention_days) \
+         SELECT $1, a.name || ' (test)', 'paid', $3, NULL, $4, $5, $5, $6, a.id, a.item_retention_days \
+         FROM accounts a WHERE a.id = $2 AND a.live_account_id IS NULL \
+         ON CONFLICT (live_account_id) DO NOTHING",
+    )
+    .bind(random_id("acct"))
+    .bind(live_account_id)
+    .bind(TEST_HOURLY_ACTIONS)
+    .bind(TEST_MAX_TENANTS)
+    .bind(TEST_ACTIONS_PER_SEC)
+    .bind(TEST_READS_PER_SEC)
+    .execute(pool)
+    .await?;
+    sqlx::query_as::<_, Account>(&format!("SELECT {ACCOUNT_COLUMNS} FROM accounts WHERE live_account_id = $1"))
+        .bind(live_account_id)
+        .fetch_optional(pool)
+        .await
+}
+
+/// Issue a test key (`tl_test_…`) for a real account. It belongs to the
+/// account's test account (created if needed), so calls with it see only
+/// test customers. `None` when the account doesn't exist or is a test account.
+pub async fn issue_test_key(
+    pool: &PgPool,
+    live_account_id: &str,
+    label: Option<&str>,
+) -> Result<Option<IssuedKey>, sqlx::Error> {
+    let Some(test) = test_account(pool, live_account_id).await? else {
+        return Ok(None);
+    };
+    insert_key(pool, &test.id, label, secret_with_prefix(TEST_KEY_PREFIX)).await.map(Some)
+}
+
+async fn insert_key(
+    pool: &PgPool,
+    account_id: &str,
+    label: Option<&str>,
+    secret: String,
+) -> Result<IssuedKey, sqlx::Error> {
     let prefix = format!("{}…", &secret[..KEY_PREFIX.len() + 8]);
     let id = random_id("key");
     sqlx::query(
@@ -581,7 +659,7 @@ pub async fn list_accounts(pool: &PgPool) -> Result<Vec<AccountSummary>, sqlx::E
         "SELECT a.id, a.name, a.plan, a.status, a.trial_started_at, a.trial_ends_at, a.monthly_request_limit, \
                 a.hourly_request_limit, a.grace_hourly_request_limit, a.grace_ends_at, \
                 a.max_tenants, a.rate_limit_per_sec, a.burst_per_sec, a.read_rate_limit_per_sec, a.card_token, \
-                a.created_at, \
+                a.live_account_id, a.created_at, \
                 (SELECT COUNT(*) FROM api_keys k WHERE k.account_id = a.id AND k.revoked_at IS NULL) AS active_keys, \
                 (SELECT COUNT(*) FROM wallets w WHERE w.account_id = a.id) AS tenants, \
                 COALESCE((SELECT u.request_count FROM account_usage u \
@@ -624,7 +702,11 @@ pub async fn item_retention_days(pool: &PgPool, account_id: &str) -> Result<Opti
 }
 
 pub async fn set_item_retention_days(pool: &PgPool, account_id: &str, days: Option<i32>) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE accounts SET item_retention_days = $2, updated_at = NOW() WHERE id = $1")
+    // A live account's setting carries over to its test account, so test and
+    // live `chargeOnce` behave the same; a test account's own change stays its own.
+    sqlx::query(
+        "UPDATE accounts SET item_retention_days = $2, updated_at = NOW() WHERE id = $1 OR live_account_id = $1",
+    )
         .bind(account_id)
         .bind(days)
         .execute(pool)
