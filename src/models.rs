@@ -78,7 +78,7 @@ pub struct BucketHold {
 }
 
 /// A bucket of expiring credits, as listed by the wallet endpoint.
-#[derive(Debug, Clone, sqlx::FromRow, Serialize)]
+#[derive(Debug, Clone, sqlx::FromRow, Serialize, Deserialize)]
 pub struct CreditBucket {
     pub id: Uuid,
     pub granted: i64,
@@ -88,7 +88,7 @@ pub struct CreditBucket {
     pub created_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, sqlx::FromRow, Serialize)]
+#[derive(Debug, Clone, sqlx::FromRow, Serialize, Deserialize)]
 pub struct LedgerEntry {
     pub id: Uuid,
     pub tenant_id: String,

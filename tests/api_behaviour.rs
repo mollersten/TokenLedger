@@ -142,9 +142,95 @@ async fn concurrent_first_grants_create_one_wallet() {
     app.assert_ledger_reconciles(&tenant).await;
 }
 
-/// Both requests pass the lock-free idempotency fast path, then queue on the
-/// wallet lock. The second must be stopped by the idempotency gate inside the
-/// write statement and replay the first one's response.
+/// The race in `duplicate_queued_behind_lock_replays_via_gate`, for a
+/// commit: the second request finds the reservation
+/// already committed (`reservation_not_pending`) before it reaches the
+/// write, and the idempotency gate must still turn that into a replay of
+/// the first commit's answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn duplicate_commit_queued_behind_lock_replays_via_gate() {
+    let app = TestApp::spawn().await;
+    let tenant = unique_tenant("cus_gate_commit");
+    app.grant(&tenant, 100).await;
+    let id = reservation_id(&app.reserve(&tenant, 10, 300).await);
+
+    let holder = app.hold_wallet_lock(&tenant).await;
+    let key = new_key();
+    let body = json!({ "tenant_id": tenant, "reservation_id": id, "actual_credits_used": 7, "metadata": {} });
+    let spawn_commit = || {
+        let (router, key, body) = (app.api.clone(), key.clone(), body.clone());
+        tokio::spawn(async move { post(&router, "/v1/credits/commit", &key, body).await })
+    };
+    let (first, second) = (spawn_commit(), spawn_commit());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    holder.rollback().await.unwrap();
+
+    let (a, b) = (first.await.unwrap(), second.await.unwrap());
+    assert_eq!((a.status, b.status), (StatusCode::OK, StatusCode::OK), "{} / {}", a.body, b.body);
+    assert_eq!(a.body, b.body);
+    assert_eq!([a.replayed, b.replayed].iter().filter(|r| **r).count(), 1, "exactly one replay");
+    assert_eq!(app.count_ledger(&tenant, "COMMIT").await, 1);
+    assert_eq!(app.balances(&tenant).await, (93, 0));
+    app.assert_ledger_reconciles(&tenant).await;
+}
+
+/// A retry after the first request finished (no race) replays its answer
+/// from the lock statement, for every kind of write, and writes nothing.
+/// Reusing the key with a different body is refused.
+#[tokio::test]
+async fn sequential_retries_replay_every_write() {
+    let app = TestApp::spawn().await;
+    // Grant to a tenant with no wallet yet, then retry it.
+    let tenant = unique_tenant("cus_retry");
+    let grant_key = new_key();
+    let grant_body = json!({ "tenant_id": tenant, "amount": 100 });
+    let first = app.post("/v1/credits/grant", &grant_key, grant_body.clone()).await;
+    let again = app.post("/v1/credits/grant", &grant_key, grant_body).await;
+    assert_eq!((first.status, again.status), (StatusCode::OK, StatusCode::OK), "{}", again.body);
+    assert!(!first.replayed && again.replayed);
+    assert_eq!(first.body, again.body);
+    assert_eq!(app.count_ledger(&tenant, "GRANT").await, 1);
+
+    // Reserve, commit and release: each retry replays and writes nothing.
+    let reserve_key = new_key();
+    let reserve_body = json!({ "tenant_id": tenant, "feature": "retry", "estimate_credits": 10, "ttl_seconds": 300 });
+    let reserved = app.post("/v1/credits/reserve", &reserve_key, reserve_body.clone()).await;
+    let reserved_again = app.post("/v1/credits/reserve", &reserve_key, reserve_body).await;
+    assert!(reserved_again.replayed);
+    assert_eq!(reserved.body, reserved_again.body);
+    assert_eq!(app.count_reservations(&tenant).await, 1);
+    let id = reservation_id(&reserved);
+
+    let commit_key = new_key();
+    let committed = app.commit(&tenant, id, 4, &commit_key).await;
+    let committed_again = app.commit(&tenant, id, 4, &commit_key).await;
+    assert_eq!(committed_again.status, StatusCode::OK, "{}", committed_again.body);
+    assert!(committed_again.replayed);
+    assert_eq!(committed.body, committed_again.body);
+    assert_eq!(app.count_ledger(&tenant, "COMMIT").await, 1);
+
+    let other = reservation_id(&app.reserve(&tenant, 5, 300).await);
+    let release_key = new_key();
+    let released = app.release(&tenant, other, &release_key).await;
+    let released_again = app.release(&tenant, other, &release_key).await;
+    assert_eq!(released_again.status, StatusCode::OK, "{}", released_again.body);
+    assert!(released_again.replayed);
+    assert_eq!(released.body, released_again.body);
+    assert_eq!(app.count_ledger(&tenant, "RELEASE").await, 1);
+
+    // The same key with a different body is refused, not replayed.
+    let mismatched = app.commit(&tenant, id, 5, &commit_key).await;
+    assert_eq!(mismatched.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", mismatched.body);
+    assert_eq!(mismatched.body["error"], "idempotency_key_mismatch");
+
+    assert_eq!(app.balances(&tenant).await, (96, 0));
+    app.assert_ledger_reconciles(&tenant).await;
+}
+
+/// Both requests queue on the wallet lock. The stored-response lookup in the
+/// lock statement reads the snapshot from before the wait, so neither sees
+/// the other's response there: the second must be stopped by the
+/// idempotency gate inside the write statement and replay the first one's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn duplicate_queued_behind_lock_replays_via_gate() {
     let app = TestApp::spawn().await;
@@ -518,6 +604,39 @@ async fn ledger_entries_are_append_only() {
         .await;
     assert!(delete.is_err(), "DELETE on ledger_entries must be rejected");
     assert_eq!(app.count_ledger(&tenant, "GRANT").await, 1);
+}
+
+/// The wallet endpoint reads its buckets and ledger tail as JSON built by
+/// Postgres; every timestamp must still come out exactly as chrono writes
+/// it (RFC 3339, UTC, `Z`), to the microsecond.
+#[tokio::test]
+async fn wallet_endpoint_timestamps_match_the_database() {
+    let app = TestApp::spawn().await;
+    let tenant = unique_tenant("cus_wallet_ts");
+    let bucket = app.grant_expiring(&tenant, 5, Utc::now() + ChronoDuration::days(3)).await;
+    let res = app.get(&format!("/v1/tenants/{tenant}/wallet")).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+
+    let expires_at: chrono::DateTime<Utc> =
+        sqlx::query_scalar("SELECT expires_at FROM credit_buckets WHERE id = $1")
+            .bind(bucket)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    let (entry_created, updated): (chrono::DateTime<Utc>, chrono::DateTime<Utc>) = sqlx::query_as(
+        "SELECT l.created_at, w.updated_at FROM ledger_entries l \
+         JOIN wallets w ON w.account_id = l.account_id AND w.tenant_id = l.tenant_id \
+         WHERE l.account_id = $1 AND l.tenant_id = $2 ORDER BY l.created_at DESC, l.id DESC LIMIT 1",
+    )
+    .bind(&app.account_id)
+    .bind(&tenant)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert_eq!(res.body["credit_buckets"][0]["expires_at"], json!(expires_at));
+    assert_eq!(res.body["recent_ledger"][0]["created_at"], json!(entry_created));
+    assert_eq!(res.body["updated_at"], json!(updated));
+    assert!(res.body["recent_ledger"][0]["created_at"].as_str().unwrap().ends_with('Z'));
 }
 
 #[tokio::test]

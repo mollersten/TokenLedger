@@ -134,14 +134,14 @@ impl Mutation {
 /// The envelope every mutating endpoint runs in:
 ///
 /// 1. Validate `Idempotency-Key` and the body (failures are not cached).
-/// 2. Fast path: replay a stored response without taking any lock.
-/// 3. `BEGIN`, lock the wallet row `FOR UPDATE` (grant creates it if needed,
-///    subject to the account's tenant limit), and expire any credit bucket
-///    that is past its expiry.
-/// 4. Decide the outcome and its writes in memory (commit/release read the
+/// 2. `BEGIN`, lock the wallet row `FOR UPDATE` (grant creates it if needed,
+///    subject to the account's tenant limit) and, in the same statement, read
+///    any response already stored under the key: if there is one, replay it.
+///    Then expire any credit bucket that is past its expiry.
+/// 3. Decide the outcome and its writes in memory (commit/release read the
 ///    reservation first; spending from a wallet with expiring credits reads
 ///    its buckets).
-/// 5. Flush all writes plus the idempotency record in one statement, gated
+/// 4. Flush all writes plus the idempotency record in one statement, gated
 ///    on the idempotency insert: if a duplicate with the same key committed
 ///    while we waited for the lock, nothing is written and its stored
 ///    response is replayed instead. Otherwise `COMMIT`.
@@ -160,21 +160,18 @@ async fn execute(
     let account_id = caller.account_id.as_str();
     let tenant_id = mutation.tenant_id().to_owned();
 
-    if let Some(stored) = idempotency::lookup(&state.pool, account_id, &tenant_id, &key).await? {
-        return idempotency::replay(stored, endpoint.path(), &hash);
-    }
-
     // Wait here, without a database connection, while this wallet already
     // has requests in flight (see `gate`).
     let _permit = state.gates.wallet(account_id, &tenant_id).await?;
     let mut tx = state.pool.begin().await?;
     let locked = match &mutation {
         Mutation::Grant(_) => Some(
-            ledger::lock_or_create_wallet(&mut tx, account_id, &tenant_id, caller.max_tenants).await?,
+            ledger::lock_or_create_wallet_for_request(&mut tx, account_id, &tenant_id, caller.max_tenants, Some(&key))
+                .await?,
         ),
-        _ => ledger::lock_wallet(&mut tx, account_id, &tenant_id).await?,
+        _ => ledger::lock_wallet_for_request(&mut tx, account_id, &tenant_id, Some(&key)).await?,
     };
-    let Some(locked) = locked else {
+    let Some((locked, stored)) = locked else {
         tx.rollback().await?;
         // A tenant that was never granted anything has no wallet yet: to a
         // reserve that means 0 credits, the same answer as an empty wallet
@@ -193,6 +190,11 @@ async fn execute(
         }
         return Err(ApiError::wallet_not_found(&tenant_id));
     };
+    // A retry of a request that already completed: answer what it answered.
+    if let Some(stored) = stored {
+        tx.rollback().await?;
+        return idempotency::replay(stored, endpoint.path(), &hash);
+    }
     // An item reserve decides from the item's state, which a duplicate of
     // this request (same key) may have just changed while we waited for the
     // lock. Answer that duplicate's stored response rather than a conflict.
@@ -348,22 +350,13 @@ async fn get_wallet(
     Path(tenant_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     validate_tenant_id(&tenant_id)?;
-    // One REPEATABLE READ snapshot so balances and the ledger tail agree.
-    let mut tx = state.pool.begin().await?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-        .execute(&mut *tx)
-        .await?;
-    let Some(wallet) = ledger::fetch_wallet(&mut tx, &caller.account_id, &tenant_id).await? else {
-        tx.rollback().await?;
+    // One statement, so one round trip and one snapshot: the balances and
+    // the ledger tail agree.
+    let Some(ledger::WalletView { wallet, buckets, recent }) =
+        ledger::read_wallet_view(&state.pool, &caller.account_id, &tenant_id, RECENT_LEDGER_LIMIT).await?
+    else {
         return Err(ApiError::wallet_not_found(&tenant_id));
     };
-    let buckets = if wallet.expiring_credits > 0 {
-        ledger::live_buckets(&mut tx, &caller.account_id, &tenant_id).await?
-    } else {
-        Vec::new()
-    };
-    let recent = ledger::recent_ledger(&mut tx, &caller.account_id, &tenant_id, RECENT_LEDGER_LIMIT).await?;
-    tx.commit().await?;
 
     // Credits past their expiry are left out even if no request or reaper
     // pass has written their CREDIT_EXPIRE entry yet.

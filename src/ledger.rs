@@ -91,6 +91,7 @@ use uuid::Uuid;
 
 use crate::{
     error::ApiError,
+    idempotency::StoredResponse,
     models::{
         BucketHold, CommitRequest, CreditBucket, EntryType, GrantRequest, LEDGER_COLUMNS, LedgerEntry, MAX_CREDITS,
         Outcome, RESERVATION_COLUMNS, RefundRequest, ReleaseRequest, Reservation, ReservationStatus, ReserveRequest,
@@ -111,20 +112,57 @@ pub struct LockedWallet {
     pub now: DateTime<Utc>,
 }
 
-/// Pessimistic lock on the tenant's wallet row; waits for other writers.
-pub async fn lock_wallet(
+#[derive(sqlx::FromRow)]
+struct LockedRow {
+    #[sqlx(flatten)]
+    wallet: Wallet,
+    now: DateTime<Utc>,
+    idem_endpoint: Option<String>,
+    idem_request_hash: Option<String>,
+    idem_response_status: Option<i16>,
+    idem_response_body: Option<Value>,
+}
+
+/// Pessimistic lock on the tenant's wallet row (waits for other writers)
+/// plus, in the same statement, the response stored under the request's
+/// Idempotency-Key, if any: one round trip instead of a separate lookup
+/// before the lock. Pass `None` for no key.
+///
+/// The stored response is read from the statement's snapshot, taken before
+/// any wait for the lock, so a duplicate that commits while this request
+/// waits is not seen here. That is safe: the write that ends the request is
+/// gated on inserting the idempotency record, which catches it.
+pub async fn lock_wallet_for_request(
     conn: &mut PgConnection,
     account_id: &str,
     tenant_id: &str,
-) -> Result<Option<LockedWallet>, sqlx::Error> {
-    sqlx::query_as::<_, LockedWallet>(&format!(
-        "SELECT {WALLET_COLUMNS}, NOW() AS now FROM wallets \
-         WHERE account_id = $1 AND tenant_id = $2 FOR UPDATE"
-    ))
+    idempotency_key: Option<&str>,
+) -> Result<Option<(LockedWallet, Option<StoredResponse>)>, sqlx::Error> {
+    let row = sqlx::query_as::<_, LockedRow>(
+        "SELECT w.id, w.account_id, w.tenant_id, w.available_credits, w.reserved_credits, \
+                w.expiring_credits, w.next_expiry_at, w.updated_at, NOW() AS now, \
+                i.endpoint AS idem_endpoint, i.request_hash AS idem_request_hash, \
+                i.response_status AS idem_response_status, i.response_body AS idem_response_body \
+         FROM wallets w \
+         LEFT JOIN idempotency_keys i \
+           ON i.account_id = w.account_id AND i.tenant_id = w.tenant_id AND i.idempotency_key = $3 \
+         WHERE w.account_id = $1 AND w.tenant_id = $2 \
+         FOR UPDATE OF w",
+    )
     .bind(account_id)
     .bind(tenant_id)
+    .bind(idempotency_key)
     .fetch_optional(conn)
-    .await
+    .await?;
+    Ok(row.map(|r| {
+        let stored = match (r.idem_endpoint, r.idem_request_hash, r.idem_response_status, r.idem_response_body) {
+            (Some(endpoint), Some(request_hash), Some(response_status), Some(response_body)) => {
+                Some(StoredResponse { endpoint, request_hash, response_status, response_body })
+            }
+            _ => None,
+        };
+        (LockedWallet { wallet: r.wallet, now: r.now }, stored)
+    }))
 }
 
 /// Lock the wallet, creating it first if the tenant has none (grant only).
@@ -140,8 +178,20 @@ pub async fn lock_or_create_wallet(
     tenant_id: &str,
     max_tenants: Option<i32>,
 ) -> Result<LockedWallet, ApiError> {
-    if let Some(locked) = lock_wallet(conn, account_id, tenant_id).await? {
-        return Ok(locked);
+    Ok(lock_or_create_wallet_for_request(conn, account_id, tenant_id, max_tenants, None).await?.0)
+}
+
+/// [`lock_or_create_wallet`] that also returns the response stored under the
+/// request's Idempotency-Key, as [`lock_wallet_for_request`] does.
+pub async fn lock_or_create_wallet_for_request(
+    conn: &mut PgConnection,
+    account_id: &str,
+    tenant_id: &str,
+    max_tenants: Option<i32>,
+    idempotency_key: Option<&str>,
+) -> Result<(LockedWallet, Option<StoredResponse>), ApiError> {
+    if let Some(found) = lock_wallet_for_request(conn, account_id, tenant_id, idempotency_key).await? {
+        return Ok(found);
     }
     if let Some(max) = max_tenants {
         sqlx::query("SELECT 1 FROM accounts WHERE id = $1 FOR NO KEY UPDATE")
@@ -174,7 +224,9 @@ pub async fn lock_or_create_wallet(
     .bind(tenant_id)
     .execute(&mut *conn)
     .await?;
-    Ok(lock_wallet(conn, account_id, tenant_id).await?.ok_or(sqlx::Error::RowNotFound)?)
+    Ok(lock_wallet_for_request(conn, account_id, tenant_id, idempotency_key)
+        .await?
+        .ok_or(sqlx::Error::RowNotFound)?)
 }
 
 /// Non-blocking variant used by the reaper: returns `None` when another
@@ -1514,64 +1566,74 @@ pub async fn prune_expired_items(pool: &sqlx::PgPool) -> Result<u64, sqlx::Error
 // Reads
 // ---------------------------------------------------------------------------
 
-pub async fn fetch_wallet(
-    conn: &mut PgConnection,
-    account_id: &str,
-    tenant_id: &str,
-) -> Result<Option<Wallet>, sqlx::Error> {
-    sqlx::query_as::<_, Wallet>(&format!(
-        "SELECT {WALLET_COLUMNS} FROM wallets WHERE account_id = $1 AND tenant_id = $2"
-    ))
-    .bind(account_id)
-    .bind(tenant_id)
-    .fetch_optional(conn)
-    .await
-}
-
-/// A bucket listing for the wallet endpoint, with `NOW()` of the reading
-/// transaction so the caller can tell which buckets are already past expiry.
-#[derive(Debug, sqlx::FromRow)]
+/// A bucket listing for the wallet endpoint, with whether the bucket is
+/// already past its expiry as of the read.
+#[derive(Debug, serde::Deserialize)]
 pub struct BucketRow {
-    #[sqlx(flatten)]
+    #[serde(flatten)]
     pub bucket: CreditBucket,
     pub due: bool,
 }
 
-/// Buckets with credits left, soonest expiry first. Includes buckets whose
-/// expiry has passed but which the reaper has not processed yet (`due`).
-pub async fn live_buckets(
-    conn: &mut PgConnection,
-    account_id: &str,
-    tenant_id: &str,
-) -> Result<Vec<BucketRow>, sqlx::Error> {
-    sqlx::query_as::<_, BucketRow>(
-        "SELECT id, granted, remaining, expires_at, reason, created_at, expires_at <= NOW() AS due \
-         FROM credit_buckets \
-         WHERE account_id = $1 AND tenant_id = $2 AND settled_at IS NULL AND remaining > 0 \
-         ORDER BY expires_at, id",
-    )
-    .bind(account_id)
-    .bind(tenant_id)
-    .fetch_all(conn)
-    .await
+/// What the wallet endpoint shows: the wallet, its buckets with credits
+/// left (soonest expiry first, including buckets past their expiry that the
+/// reaper has not processed yet, marked `due`; empty unless the wallet has
+/// expiring credits), and its newest ledger entries, newest first.
+#[derive(Debug)]
+pub struct WalletView {
+    pub wallet: Wallet,
+    pub buckets: Vec<BucketRow>,
+    pub recent: Vec<LedgerEntry>,
 }
 
-pub async fn recent_ledger(
-    conn: &mut PgConnection,
+#[derive(sqlx::FromRow)]
+struct WalletViewRow {
+    #[sqlx(flatten)]
+    wallet: Wallet,
+    buckets: sqlx::types::Json<Vec<BucketRow>>,
+    recent: sqlx::types::Json<Vec<LedgerEntry>>,
+}
+
+/// Read a wallet, its buckets and its ledger tail in one statement: one
+/// round trip, and one snapshot, so the balances and the ledger tail agree
+/// without a transaction. The buckets and entries come back as JSON and are
+/// parsed into the same types the other reads use.
+pub async fn read_wallet_view<'e, E>(
+    executor: E,
     account_id: &str,
     tenant_id: &str,
-    limit: i64,
-) -> Result<Vec<LedgerEntry>, sqlx::Error> {
-    sqlx::query_as::<_, LedgerEntry>(&format!(
-        "SELECT {LEDGER_COLUMNS} FROM ledger_entries l LEFT JOIN reservations r ON r.id = l.reservation_id \
-         WHERE l.account_id = $1 AND l.tenant_id = $2 \
-         ORDER BY l.created_at DESC, l.id DESC LIMIT $3"
+    recent_limit: i64,
+) -> Result<Option<WalletView>, sqlx::Error>
+where
+    E: sqlx::PgExecutor<'e>,
+{
+    let row = sqlx::query_as::<_, WalletViewRow>(&format!(
+        "SELECT w.id, w.account_id, w.tenant_id, w.available_credits, w.reserved_credits, \
+                w.expiring_credits, w.next_expiry_at, w.updated_at, \
+                CASE WHEN w.expiring_credits > 0 THEN COALESCE(( \
+                    SELECT jsonb_agg(jsonb_build_object( \
+                               'id', b.id, 'granted', b.granted, 'remaining', b.remaining, \
+                               'expires_at', b.expires_at, 'reason', b.reason, \
+                               'created_at', b.created_at, 'due', b.expires_at <= NOW()) \
+                           ORDER BY b.expires_at, b.id) \
+                    FROM credit_buckets b \
+                    WHERE b.account_id = w.account_id AND b.tenant_id = w.tenant_id \
+                      AND b.settled_at IS NULL AND b.remaining > 0), '[]'::jsonb) \
+                ELSE '[]'::jsonb END AS buckets, \
+                COALESCE(( \
+                    SELECT jsonb_agg(to_jsonb(e) ORDER BY e.created_at DESC, e.id DESC) \
+                    FROM (SELECT {LEDGER_COLUMNS} \
+                          FROM ledger_entries l LEFT JOIN reservations r ON r.id = l.reservation_id \
+                          WHERE l.account_id = w.account_id AND l.tenant_id = w.tenant_id \
+                          ORDER BY l.created_at DESC, l.id DESC LIMIT $3) e), '[]'::jsonb) AS recent \
+         FROM wallets w WHERE w.account_id = $1 AND w.tenant_id = $2"
     ))
     .bind(account_id)
     .bind(tenant_id)
-    .bind(limit)
-    .fetch_all(conn)
-    .await
+    .bind(recent_limit)
+    .fetch_optional(executor)
+    .await?;
+    Ok(row.map(|r| WalletView { wallet: r.wallet, buckets: r.buckets.0, recent: r.recent.0 }))
 }
 
 #[cfg(test)]
