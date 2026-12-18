@@ -10,6 +10,7 @@
 //! database that isn't on this machine.
 #![allow(dead_code)]
 
+pub mod fake_resend;
 pub mod fake_stripe;
 
 use std::time::Duration;

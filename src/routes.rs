@@ -46,6 +46,8 @@ pub fn router(state: AppState) -> Router {
         .merge(v1)
         // The card link and Stripe's webhook: no API key (a browser, Stripe).
         .merge(crate::billing::routes())
+        // The website's sign-up form: no API key (a browser).
+        .merge(crate::signup::routes(state.clone()))
         // Readiness (can reach the database) vs. liveness (the process
         // answers): a database blip should not get every instance restarted.
         .route("/healthz", get(health))

@@ -5,6 +5,7 @@ use crate::{
     billing::{self, BillingConfig},
     email::{self, EmailConfig},
     idempotency, import, reaper,
+    signup::{self, SignupConfig},
     stripe::{self, Prices, StripeConfig},
 };
 
@@ -28,6 +29,10 @@ pub struct Config {
     pub email: Option<EmailConfig>,
     /// How often the email outbox is sent.
     pub email_interval: Duration,
+    /// The website (`SITE_URL`) and who may call sign-up from a browser
+    /// (`SIGNUP_ORIGINS`, comma-separated; the site and its www twin by
+    /// default).
+    pub signup: SignupConfig,
 }
 
 /// Supabase's session pooler allows 15 sessions on the smallest compute; 10
@@ -103,6 +108,21 @@ pub fn email_from_env() -> Result<Option<EmailConfig>, String> {
     }))
 }
 
+fn signup_from_env() -> Result<SignupConfig, String> {
+    let site_url = env::var("SITE_URL").unwrap_or_else(|_| signup::DEFAULT_SITE_URL.to_owned());
+    if !(site_url.starts_with("https://") || site_url.starts_with("http://localhost") || site_url.starts_with("http://127.0.0.1")) {
+        return Err("SITE_URL must start with https:// (or be http://localhost for local runs)".to_owned());
+    }
+    let mut config = SignupConfig::for_site(&site_url);
+    config.per_hour_in_all = positive("SIGNUP_MAX_PER_HOUR", signup::DEFAULT_PER_HOUR_IN_ALL)?;
+    config.per_day_in_all = positive("SIGNUP_MAX_PER_DAY", signup::DEFAULT_PER_DAY_IN_ALL)?;
+    if let Ok(origins) = env::var("SIGNUP_ORIGINS") {
+        config.allowed_origins =
+            origins.split(',').map(|o| o.trim().trim_end_matches('/').to_owned()).filter(|o| !o.is_empty()).collect();
+    }
+    Ok(config)
+}
+
 impl Config {
     pub fn from_env() -> Result<Self, String> {
         let database_url = env::var("DATABASE_URL")
@@ -135,6 +155,7 @@ impl Config {
             billing_interval: millis("BILLING_INTERVAL_MS", billing::DEFAULT_INTERVAL)?,
             email,
             email_interval: millis("EMAIL_INTERVAL_MS", email::DEFAULT_INTERVAL)?,
+            signup: signup_from_env()?,
             import_caps: import::ImportCaps {
                 customers_per_day: positive("IMPORT_CUSTOMERS_PER_DAY", import::DEFAULT_CUSTOMERS_PER_DAY)?,
                 purchases_per_day: positive("IMPORT_PURCHASES_PER_DAY", import::DEFAULT_PURCHASES_PER_DAY)?,

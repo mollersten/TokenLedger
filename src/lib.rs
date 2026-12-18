@@ -14,6 +14,7 @@ pub mod ledger;
 pub mod models;
 pub mod reaper;
 pub mod routes;
+pub mod signup;
 pub mod stripe;
 pub mod traffic;
 
@@ -44,6 +45,13 @@ pub struct AppState {
     pub import_caps: import::ImportCaps,
     /// Stripe billing and the card link; `None` when not configured.
     pub billing: Option<Arc<billing::Billing>>,
+    /// Resend, for emails that are sent at once (sign-up); `None` when not
+    /// configured, which turns sign-up off.
+    pub mailer: Option<Arc<email::Mailer>>,
+    /// The website and the sign-up limits.
+    pub signup: Arc<signup::SignupConfig>,
+    /// Sign-up transactions at a time ([`signup::MAX_CONCURRENT`]).
+    pub signup_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl AppState {
@@ -63,11 +71,31 @@ impl AppState {
             gates: Arc::new(gate::Gates::default()),
             import_caps: import::ImportCaps::default(),
             billing: None,
+            mailer: None,
+            signup: Arc::new(signup::SignupConfig::default()),
+            signup_slots: Arc::new(tokio::sync::Semaphore::new(signup::MAX_CONCURRENT)),
         }
     }
 
     pub fn with_billing(mut self, billing: billing::Billing) -> Self {
         self.billing = Some(Arc::new(billing));
+        self
+    }
+
+    pub fn with_mailer(mut self, mailer: Arc<email::Mailer>) -> Self {
+        self.mailer = Some(mailer);
+        self
+    }
+
+    /// Sign-up transactions at a time (tests; [`signup::MAX_CONCURRENT`]
+    /// otherwise).
+    pub fn with_signup_slots(mut self, slots: usize) -> Self {
+        self.signup_slots = Arc::new(tokio::sync::Semaphore::new(slots));
+        self
+    }
+
+    pub fn with_signup(mut self, signup: signup::SignupConfig) -> Self {
+        self.signup = Arc::new(signup);
         self
     }
 

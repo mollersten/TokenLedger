@@ -6,29 +6,23 @@
 
 mod common;
 
-use std::{
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::time::Duration;
 
 use axum::{
-    Json, Router,
     body::Body,
-    extract::State,
     http::{HeaderMap, Method, Request, StatusCode, header},
-    response::IntoResponse,
-    routing::post,
 };
 use backend::{
     accounts::{self, Mode, NewAccount, Plan},
     auth::{HEADER_CARD_URL, HEADER_PLAN_CHANGE_AT, HEADER_UPGRADE_TO},
     billing::{self, PassStats},
-    email::{self, EmailConfig, Mailer, Paragraph},
+    email::{self, Paragraph},
     stripe,
 };
 use chrono::{DateTime, TimeDelta, Utc};
 use common::{
     TestApp, TestResponse,
+    fake_resend::fake_resend,
     fake_stripe::{FakeStripe, GOOD_CARD, OPERATOR_EMAIL, PUBLIC_URL, WEBHOOK_SECRET},
     unique_tenant,
 };
@@ -881,37 +875,6 @@ async fn the_account_page_shows_the_plan_and_its_traffic() {
 // ---------------------------------------------------------------------------
 // The email outbox
 // ---------------------------------------------------------------------------
-
-#[derive(Default)]
-struct FakeResend {
-    /// Answer 500 to this many requests first.
-    failures_left: usize,
-    received: Vec<(HeaderMap, Value)>,
-}
-
-async fn resend(State(state): State<Arc<Mutex<FakeResend>>>, headers: HeaderMap, Json(body): Json<Value>) -> impl IntoResponse {
-    let mut s = state.lock().unwrap();
-    s.received.push((headers, body));
-    if s.failures_left > 0 {
-        s.failures_left -= 1;
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "message": "try again" })));
-    }
-    (StatusCode::OK, Json(json!({ "id": Uuid::new_v4().to_string() })))
-}
-
-async fn fake_resend(failures: usize) -> (Mailer, Arc<Mutex<FakeResend>>) {
-    let state = Arc::new(Mutex::new(FakeResend { failures_left: failures, ..FakeResend::default() }));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let app = Router::new().route("/emails", post(resend)).with_state(state.clone());
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let mailer = Mailer::new(EmailConfig {
-        api_base: base,
-        api_key: "re_test_fake".to_owned(),
-        from: "StrictLedger <billing@strictledger.test>".to_owned(),
-    });
-    (mailer, state)
-}
 
 #[derive(Debug, sqlx::FromRow)]
 struct Delivery {

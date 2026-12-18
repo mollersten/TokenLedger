@@ -488,7 +488,7 @@ fn random_id(prefix: &str) -> String {
     format!("{prefix}_{}", &Uuid::new_v4().simple().to_string()[..20])
 }
 
-pub async fn create_account(pool: &PgPool, new: &NewAccount) -> Result<Account, sqlx::Error> {
+pub async fn create_account<'e>(executor: impl PgExecutor<'e>, new: &NewAccount) -> Result<Account, sqlx::Error> {
     sqlx::query_as::<_, Account>(&format!(
         "INSERT INTO accounts \
            (id, name, plan, trial_ends_at, monthly_request_limit, hourly_request_limit, \
@@ -516,7 +516,7 @@ pub async fn create_account(pool: &PgPool, new: &NewAccount) -> Result<Account, 
     .bind(new.flex_burst_size)
     .bind(new.hourly_line)
     .bind(&new.owner_email)
-    .fetch_one(pool)
+    .fetch_one(executor)
     .await
 }
 

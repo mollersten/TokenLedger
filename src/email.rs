@@ -319,11 +319,25 @@ pub async fn email_new_keys(
     ]);
     let key = format!("keys:{}:{}", live.id, test.id);
     if let Err(e) = mailer.send_now(&key, &to, "Your StrictLedger API keys", &paragraphs).await {
+        // No address here: this ends up in the server's logs.
         return Err(format!(
-            "the keys couldn't be emailed to {to} ({e}){}. If Resend took it after all, the email may still \
-             arrive, with keys that no longer work.",
+            "the keys email wasn't sent ({e}){}. If Resend took it after all, the email may still arrive, \
+             with keys that no longer work.",
             revoke_all(pool, &[&live.id, &test.id]).await
         ));
+    }
+    // Sign-ups that were waiting for this account's keys are done, whether
+    // a confirmation link or the operator sent them. Failing to record it
+    // only means a later link could send a second pair.
+    let done = sqlx::query(
+        "UPDATE signups SET verified_at = NOW(), outcome = 'keys_sent', sending_until = NULL \
+         WHERE account_id = $1 AND outcome IS NULL",
+    )
+    .bind(account_id)
+    .execute(pool)
+    .await;
+    if let Err(e) = done {
+        tracing::error!(account = %account_id, error = %e, "recording the keys email on the account's sign-ups failed");
     }
     Ok(EmailedKeys { to, live: live.into(), test: test.into() })
 }

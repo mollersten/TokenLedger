@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use backend::{AppState, auth, billing, config::Config, email, reaper};
+use backend::{AppState, auth, billing, config::Config, email, reaper, signup};
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
@@ -22,8 +22,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "database connected and migrations applied"
     );
 
-    let mut state =
-        AppState::with_auth_cache_ttl(pool.clone(), config.auth_cache_ttl).with_import_caps(config.import_caps);
+    let mut state = AppState::with_auth_cache_ttl(pool.clone(), config.auth_cache_ttl)
+        .with_import_caps(config.import_caps)
+        .with_signup(config.signup.clone());
     match config.billing {
         Some(billing_config) => {
             tracing::info!(
@@ -48,13 +49,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let lifecycle = billing::spawn(state.clone(), config.billing_interval);
     let mailer = match config.email {
         Some(email_config) => {
-            tracing::info!(from = %email_config.from, "emails through Resend");
-            Some(Arc::new(email::Mailer::new(email_config)))
+            tracing::info!(from = %email_config.from, site = %config.signup.site_url, "emails through Resend; sign-up on");
+            let mailer = Arc::new(email::Mailer::new(email_config));
+            state = state.with_mailer(mailer.clone());
+            signup::spawn_pruner(pool.clone());
+            Some(mailer)
         }
         None => {
             tracing::info!(
-                "emails off (no RESEND_API_KEY): logged instead of sent, and no account is moved up a plan, \
-                 as its owner couldn't be told"
+                "emails off (no RESEND_API_KEY): logged instead of sent, no account is moved up a plan, as its \
+                 owner couldn't be told, and sign-up is off"
             );
             None
         }
