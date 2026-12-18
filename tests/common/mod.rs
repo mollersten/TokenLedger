@@ -33,7 +33,7 @@ use sqlx::PgPool;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-pub const DEFAULT_TEST_DATABASE_URL: &str = "postgres://postgres:postgres@localhost:5432/tokenledger";
+pub const DEFAULT_TEST_DATABASE_URL: &str = "postgres://postgres:postgres@localhost:5432/strictledger";
 
 /// A router plus the API key to call it with. Cheap to clone into tasks.
 #[derive(Clone)]

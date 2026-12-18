@@ -1,4 +1,4 @@
-//! Test mode: a `tl_test_` key belongs to the account's test account, whose
+//! Test mode: a `sl_test_` key belongs to the account's test account, whose
 //! customers and balances are separate from the real ones. It is never
 //! billed, never prompted to upgrade, never starts a grace period, and has
 //! fixed limits of its own.

@@ -1,9 +1,11 @@
-//! TokenLedger: atomic usage metering, credit ledger & entitlements API.
+//! StrictLedger: atomic usage metering, credit ledger & entitlements API.
 
+pub mod account_page;
 pub mod accounts;
 pub mod auth;
 pub mod billing;
 pub mod config;
+pub mod email;
 pub mod error;
 pub mod gate;
 pub mod idempotency;
@@ -181,7 +183,7 @@ mod tests {
 
     #[test]
     fn only_local_databases_count_as_local() {
-        assert!(is_local_database("postgres://postgres:postgres@localhost:5432/tokenledger"));
+        assert!(is_local_database("postgres://postgres:postgres@localhost:5432/strictledger"));
         assert!(is_local_database("postgres://u:p@127.0.0.1/db"));
         assert!(is_local_database("postgres://u:p@[::1]:5432/db"));
         assert!(!is_local_database("postgresql://postgres.abc:pw@aws-0-eu-west-1.pooler.supabase.com:5432/postgres"));

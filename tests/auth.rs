@@ -28,11 +28,27 @@ async fn requests_without_a_valid_key_are_rejected() {
     assert_eq!(res.body["error"], "missing_api_key");
     assert_eq!(res.headers.get(header::WWW_AUTHENTICATE).unwrap(), "Bearer");
 
-    for bad in ["not-a-key", "tl_live_short", &accounts::generate_secret()] {
+    for bad in ["not-a-key", "sl_live_short", &accounts::generate_secret()] {
         let res = send(&app.api.with_key(Some(bad)), Method::GET, path, None, None).await;
         assert_eq!(res.status, StatusCode::UNAUTHORIZED, "key {bad:?}");
         assert_eq!(res.body["error"], "invalid_api_key");
     }
+
+    // A key from before the rename to StrictLedger (`tl_live_`) still works.
+    let old_key = format!("tl_live_{}", &accounts::generate_secret()[accounts::KEY_PREFIX.len()..]);
+    sqlx::query("INSERT INTO api_keys (id, account_id, key_prefix, key_hash, label) VALUES ($1, $2, $3, $4, NULL)")
+        .bind(format!("key_old_{}", uuid::Uuid::new_v4().simple()))
+        .bind(&app.account_id)
+        .bind(format!("{}…", &old_key[..16]))
+        .bind(accounts::hash_secret(&old_key))
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let res = send(&app.api.with_key(Some(&old_key)), Method::GET, path, None, None).await;
+    assert_eq!(res.status, StatusCode::NOT_FOUND, "authenticated; the wallet just doesn't exist: {}", res.body);
+    let unknown_old = format!("tl_test_{}", &accounts::generate_secret()[accounts::KEY_PREFIX.len()..]);
+    let res = send(&app.api.with_key(Some(&unknown_old)), Method::GET, path, None, None).await;
+    assert_eq!(res.body["error"], "invalid_api_key");
 
     // Mutations are rejected before any state change.
     let tenant = unique_tenant("cus_noauth");
@@ -141,7 +157,7 @@ async fn suspended_accounts_are_refused_and_ended_trials_carry_on() {
     let wallet = format!("/v1/tenants/{tenant}/wallet");
     let res = app.get(&wallet).await;
     assert_eq!(res.status, StatusCode::OK);
-    assert_eq!(res.headers[auth::HEADER_UPGRADE_TO], "starter", "the plan its quiet traffic fits");
+    assert_eq!(res.headers[auth::HEADER_UPGRADE_TO], "basic", "the plan its quiet traffic fits");
     assert!(res.headers.contains_key(auth::HEADER_TRIAL_ENDS));
     assert_eq!(app.grant_raw(&tenant, 5).await.status, StatusCode::OK);
     // Billing is off here, so it waits on its trial's limits.
@@ -156,7 +172,7 @@ async fn suspended_accounts_are_refused_and_ended_trials_carry_on() {
     let stats = backend::billing::run_for_account(&app.state, &app.account_id).await.unwrap();
     assert_eq!(stats.trials_to_free, 1);
     let account = accounts::get_account(&app.pool, &app.account_id).await.unwrap().unwrap();
-    assert_eq!((account.plan, account.hourly_request_limit), (accounts::Plan::Free, Some(120)));
+    assert_eq!((account.plan, account.sustained_per_min, account.hourly_request_limit), (accounts::Plan::Free, Some(5), None));
     assert_eq!(app.grant_raw(&tenant, 5).await.status, StatusCode::OK);
 
     // Converting to paid removes the trial window entirely.
@@ -208,7 +224,7 @@ async fn reads_and_actions_have_separate_per_second_budgets() {
     assert_eq!(app.grant_raw(&tenant, 1).await.status, StatusCode::OK);
     let res = app.grant_raw(&tenant, 1).await;
     assert_eq!(res.status, StatusCode::TOO_MANY_REQUESTS);
-    assert!(res.body["message"].as_str().unwrap().contains("2 actions in any one second"), "{}", res.body);
+    assert!(res.body["message"].as_str().unwrap().contains("2 actions (grants and charges) a second"), "{}", res.body);
 
     // ...while reads have a budget of their own.
     assert_eq!(app.get(&path).await.status, StatusCode::OK);

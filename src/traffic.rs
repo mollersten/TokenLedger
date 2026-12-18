@@ -1,48 +1,48 @@
-//! Per-account traffic history, from which [`fitting_plan`] picks the plan an
-//! account moves to when its trial ends.
+//! Per-account traffic history: the actions of every account in every clock
+//! hour (UTC), and the most actions in any one second of it.
 //!
-//! For every account and clock hour (UTC) it records the actions, the most
-//! actions in any one second, and, for each of [`BILLED_PLANS`], the actions
-//! that plan's per-second limits would have held back. Those come from running
-//! the plan's own buckets ([`auth::action_buckets`], as the limiter runs them)
-//! over the account's traffic, second by second. So a plan fits exactly when
-//! its limiter would have let all of the traffic through: no second above its
-//! burst, and no stretch above its normal rate longer than its burst budget
-//! allows.
+//! The plans are matched to it hour by hour (see [`crate::accounts::Limits`]):
+//! - a trial's plan is the smallest whose hourly line covers the 95th
+//!   percentile of the trial's hours ([`trial_match`]), so a one-off launch
+//!   spike doesn't decide it;
+//! - in Flex mode, an hour above the plan's line is an overflow hour
+//!   ([`overflow_hours`]), and ten of them in a billing period move the
+//!   account up a plan (see [`crate::billing`]).
 //!
-//! (Counting the seconds above the normal rate over the whole trial would not
-//! do. The burst budget holds [`BURST_SECONDS`](auth::BURST_SECONDS) of
-//! bursting and refills at the normal rate, so a 10-minute job at Starter's
-//! burst is throttled after about 36 seconds, even if it runs only once a day
-//! and so stays above the normal rate for well under 1% of the week.)
-//!
-//! Actions are counted as the per-second limits count them
+//! Actions are counted as the rate limits count them
 //! ([`Usage::half_actions`]), in halves: a grant or a settings write is two, a
-//! reserve one, and the commit or release that finishes it one. A finish is
-//! never held back: it borrows from the buckets, as it does in the limiter.
+//! reserve one, and the commit or release that finishes it one, so a charge
+//! is one action.
 //!
 //! Like [`UsageMeter`](crate::auth::UsageMeter) it counts in memory and is
 //! flushed to `account_traffic_hourly` in batches, so the hot path never
 //! writes a row. Only accepted requests are recorded. A second is added to
 //! its hour once it is over (at the account's next request or the next
-//! flush). Per process, like the rate limiter: with several API instances
-//! each records its own share, and the stored peak is the largest of theirs.
+//! flush). Per process: with several API instances each records its own
+//! share, and the stored peak is the largest of theirs.
 
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{Mutex, PoisonError},
 };
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use sqlx::PgPool;
 
 use crate::{
-    accounts::{BILLED_PLANS, Plan},
-    auth::{self, Bucket, Usage, hour_start},
+    accounts::{BILLED_PLANS, Plan, TRIAL_DAYS},
+    auth::{Usage, hour_start},
 };
 
 /// How long hourly traffic is kept.
 pub const RETENTION_DAYS: i32 = 35;
+
+/// The hours a trial's plan is matched on: its first five days, the quote
+/// frozen 48 hours before the first charge.
+pub const TRIAL_QUOTE_HOURS: i64 = 120;
+
+/// The percentile of an account's hours that a plan's hourly line must cover.
+pub const MATCH_PERCENTILE: f64 = 0.95;
 
 /// An account's traffic over one hour, or over several added up.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -51,9 +51,6 @@ pub struct Traffic {
     pub half_actions: u64,
     /// The most actions in any one second, in halves.
     pub peak_half_actions: u64,
-    /// Actions, in halves, that the per-second limits of each of
-    /// [`BILLED_PLANS`] would have held back, in that order.
-    pub held_back: [u64; 3],
 }
 
 impl Traffic {
@@ -65,18 +62,9 @@ impl Traffic {
         self.peak_half_actions as f64 / 2.0
     }
 
-    /// Actions `plan`'s per-second limits would have held back; 0 for a plan
-    /// that is not one of [`BILLED_PLANS`].
-    pub fn held_back(&self, plan: Plan) -> f64 {
-        BILLED_PLANS.iter().position(|p| *p == plan).map_or(0.0, |i| self.held_back[i] as f64 / 2.0)
-    }
-
     fn merge(&mut self, other: &Traffic) {
         self.half_actions += other.half_actions;
         self.peak_half_actions = self.peak_half_actions.max(other.peak_half_actions);
-        for (mine, theirs) in self.held_back.iter_mut().zip(other.held_back) {
-            *mine += theirs;
-        }
     }
 
     fn is_empty(&self) -> bool {
@@ -84,56 +72,116 @@ impl Traffic {
     }
 }
 
-/// The plan for an account with this traffic: the smallest of
-/// [`BILLED_PLANS`] whose per-second limits would have held none of it back.
-/// Scale if none would.
-pub fn fitting_plan(traffic: &Traffic) -> Plan {
+/// The `p` percentile (0 to 1) of `hours`, by nearest rank: the smallest
+/// value at least that share of the hours are at or below. 0 for no hours.
+pub fn percentile(hours: &[f64], p: f64) -> f64 {
+    if hours.is_empty() {
+        return 0.0;
+    }
+    let mut sorted = hours.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let rank = ((p * sorted.len() as f64).ceil() as usize).clamp(1, sorted.len());
+    sorted[rank - 1]
+}
+
+/// The plan for these hourly action counts (every hour of the window, quiet
+/// ones as 0): the smallest of [`BILLED_PLANS`] whose hourly line covers
+/// their 95th percentile; Scale if none does. Never below Basic.
+pub fn matched_plan(hours: &[f64]) -> Plan {
+    let p95 = percentile(hours, MATCH_PERCENTILE);
     BILLED_PLANS
         .into_iter()
-        .zip(traffic.held_back)
-        .find(|(_, held_back)| *held_back == 0)
-        .map_or(Plan::Scale, |(plan, _)| plan)
+        .find(|plan| plan.limits().is_some_and(|l| p95 <= f64::from(l.hourly_line)))
+        .unwrap_or(Plan::Scale)
 }
 
-/// One plan's per-second limits, run over an account's traffic as the
-/// limiter would have run them.
-#[derive(Debug, Clone)]
-struct Limits {
-    buckets: Vec<Bucket>,
-    /// Tokens in each bucket, in actions; below 0 after finishes borrowed.
-    tokens: Vec<f64>,
+/// A plan matched to an account's traffic, and the 95th percentile of its
+/// hours it was matched on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Match {
+    pub plan: Plan,
+    pub p95: f64,
 }
 
-impl Limits {
-    /// Full buckets, as the limiter starts them.
-    fn of(plan: Plan) -> Self {
-        let buckets =
-            plan.speed().map_or_else(Vec::new, |s| auth::action_buckets(s.actions_per_sec, Some(s.burst_per_sec)));
-        let tokens = buckets.iter().map(|b| b.capacity).collect();
-        Self { buckets, tokens }
+/// An account's actions in each clock hour from the one containing `from` up
+/// to `to`, quiet hours as 0. At least one hour.
+pub async fn hourly_actions(
+    pool: &PgPool,
+    account_id: &str,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+) -> Result<Vec<f64>, sqlx::Error> {
+    let first = hour_start(from);
+    let count = ((to - first).num_seconds() as f64 / 3_600.0).ceil().max(1.0) as usize;
+    let rows: Vec<(DateTime<Utc>, f64)> = sqlx::query_as(
+        "SELECT hour_start, actions::float8 FROM account_traffic_hourly \
+         WHERE account_id = $1 AND hour_start >= $2 AND hour_start < $3",
+    )
+    .bind(account_id)
+    .bind(first)
+    .bind(first + TimeDelta::hours(count as i64))
+    .fetch_all(pool)
+    .await?;
+    let mut hours = vec![0.0; count];
+    for (start, actions) in rows {
+        let i = ((start - first).num_seconds() / 3_600) as usize;
+        if let Some(hour) = hours.get_mut(i) {
+            *hour += actions;
+        }
     }
+    Ok(hours)
+}
 
-    /// One second, `elapsed` seconds after the previous one counted: refill,
-    /// let through what fits of `limited` (halves the limits may refuse),
-    /// then take `finishing` (halves that may borrow). Returns the halves
-    /// held back.
-    fn second(&mut self, elapsed: f64, limited: u64, finishing: u64) -> u64 {
-        for (tokens, bucket) in self.tokens.iter_mut().zip(&self.buckets) {
-            *tokens = (*tokens + elapsed * bucket.per_sec).min(bucket.capacity);
-        }
-        let room = self.tokens.iter().fold(f64::INFINITY, |room, tokens| room.min(tokens.max(0.0)));
-        // A second's finishes come between its other requests, so those get
-        // their share of the room (all of it without finishes). Whole halves
-        // only; the small margin keeps 19.999… from losing one.
-        let share = limited as f64 / (limited + finishing).max(1) as f64;
-        let through =
-            if room.is_finite() { limited.min((room * 2.0 * share + 1e-9).floor() as u64) } else { limited };
-        let taken = (through + finishing) as f64 / 2.0;
-        for (tokens, bucket) in self.tokens.iter_mut().zip(&self.buckets) {
-            *tokens = (*tokens - taken).max(-bucket.capacity);
-        }
-        limited - through
-    }
+/// [`matched_plan`] over the hours from `from` up to `to`.
+pub async fn match_between(
+    pool: &PgPool,
+    account_id: &str,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+) -> Result<Match, sqlx::Error> {
+    let hours = hourly_actions(pool, account_id, from, to).await?;
+    Ok(Match { plan: matched_plan(&hours), p95: percentile(&hours, MATCH_PERCENTILE) })
+}
+
+/// The plan a trial that started at `starts` matches, on its hours up to
+/// `upto` and at most its first [`TRIAL_QUOTE_HOURS`]. Every hour from the
+/// start counts, quiet ones as 0, so a trial whose app went live late isn't
+/// judged on its few busy hours alone.
+pub async fn trial_match(
+    pool: &PgPool,
+    account_id: &str,
+    starts: DateTime<Utc>,
+    upto: DateTime<Utc>,
+) -> Result<Match, sqlx::Error> {
+    let to = upto.min(starts + TimeDelta::hours(TRIAL_QUOTE_HOURS)).max(starts + TimeDelta::hours(1));
+    match_between(pool, account_id, starts, to).await
+}
+
+/// The plan for a free account that gives a card after its trial: matched on
+/// its last [`TRIAL_DAYS`] days, quiet hours as 0.
+pub async fn recent_match(pool: &PgPool, account_id: &str, now: DateTime<Utc>) -> Result<Match, sqlx::Error> {
+    match_between(pool, account_id, now - TimeDelta::days(TRIAL_DAYS), now).await
+}
+
+/// The clock hours from the one containing `from` up to `to` in which the
+/// account ran more than `line` actions.
+pub async fn overflow_hours(
+    pool: &PgPool,
+    account_id: &str,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+    line: i32,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM account_traffic_hourly \
+         WHERE account_id = $1 AND hour_start >= $2 AND hour_start < $3 AND actions > $4",
+    )
+    .bind(account_id)
+    .bind(hour_start(from))
+    .bind(to)
+    .bind(f64::from(line))
+    .fetch_one(pool)
+    .await
 }
 
 /// One account: the second being counted, and the hour it belongs to.
@@ -146,13 +194,6 @@ struct Current {
     hour: DateTime<Utc>,
     /// The hour's seconds before `second`, not yet flushed.
     hour_traffic: Traffic,
-    /// The last second run through `limits`.
-    last_counted: Option<i64>,
-    /// The limits of each of [`BILLED_PLANS`], run over the seconds so far.
-    /// An account idle for an hour is forgotten, and starts again with full
-    /// buckets: every plan's buckets refill within minutes, so that loses
-    /// nothing.
-    limits: [Limits; 3],
 }
 
 /// (account, hour start, traffic)
@@ -160,15 +201,7 @@ type Batch = Vec<(String, DateTime<Utc>, Traffic)>;
 
 impl Current {
     fn new(second: i64, hour: DateTime<Utc>) -> Self {
-        Self {
-            second,
-            limited: 0,
-            finishing: 0,
-            hour,
-            hour_traffic: Traffic::default(),
-            last_counted: None,
-            limits: BILLED_PLANS.map(Limits::of),
-        }
+        Self { second, limited: 0, finishing: 0, hour, hour_traffic: Traffic::default() }
     }
 
     fn is_counting(&self) -> bool {
@@ -189,12 +222,8 @@ impl Current {
             self.hour = hour;
             self.hour_traffic = Traffic::default();
         }
-        let elapsed = self.last_counted.map_or(0.0, |last| (self.second - last) as f64);
-        let (limited, finishing) = (self.limited, self.finishing);
-        let held_back = self.limits.each_mut().map(|limits| limits.second(elapsed, limited, finishing));
-        let halves = limited + finishing;
-        self.hour_traffic.merge(&Traffic { half_actions: halves, peak_half_actions: halves, held_back });
-        self.last_counted = Some(self.second);
+        let halves = self.limited + self.finishing;
+        self.hour_traffic.merge(&Traffic { half_actions: halves, peak_half_actions: halves });
         self.limited = 0;
         self.finishing = 0;
     }
@@ -249,25 +278,17 @@ impl TrafficMeter {
         if batch.is_empty() {
             return Ok(0);
         }
-        let held_back = |i: usize| batch.iter().map(|b| b.2.held_back[i] as f64 / 2.0).collect::<Vec<_>>();
         let result = sqlx::query(
-            "INSERT INTO account_traffic_hourly \
-               (account_id, hour_start, actions, peak_actions_per_sec, held_back_starter, held_back_pro, held_back_scale) \
-             SELECT * FROM UNNEST($1::text[], $2::timestamptz[], $3::float8[], $4::float8[], $5::float8[], $6::float8[], $7::float8[]) \
+            "INSERT INTO account_traffic_hourly (account_id, hour_start, actions, peak_actions_per_sec) \
+             SELECT * FROM UNNEST($1::text[], $2::timestamptz[], $3::float8[], $4::float8[]) \
              ON CONFLICT (account_id, hour_start) DO UPDATE SET \
                actions = account_traffic_hourly.actions + EXCLUDED.actions, \
-               peak_actions_per_sec = GREATEST(account_traffic_hourly.peak_actions_per_sec, EXCLUDED.peak_actions_per_sec), \
-               held_back_starter = account_traffic_hourly.held_back_starter + EXCLUDED.held_back_starter, \
-               held_back_pro = account_traffic_hourly.held_back_pro + EXCLUDED.held_back_pro, \
-               held_back_scale = account_traffic_hourly.held_back_scale + EXCLUDED.held_back_scale",
+               peak_actions_per_sec = GREATEST(account_traffic_hourly.peak_actions_per_sec, EXCLUDED.peak_actions_per_sec)",
         )
         .bind(batch.iter().map(|b| b.0.clone()).collect::<Vec<_>>())
         .bind(batch.iter().map(|b| b.1).collect::<Vec<_>>())
         .bind(batch.iter().map(|b| b.2.actions()).collect::<Vec<_>>())
         .bind(batch.iter().map(|b| b.2.peak_actions_per_sec()).collect::<Vec<_>>())
-        .bind(held_back(0))
-        .bind(held_back(1))
-        .bind(held_back(2))
         .execute(pool)
         .await;
         match result {
@@ -321,10 +342,8 @@ pub async fn summary(
     from: DateTime<Utc>,
     to: DateTime<Utc>,
 ) -> Result<Traffic, sqlx::Error> {
-    let (actions, peak, starter, pro, scale): (f64, f64, f64, f64, f64) = sqlx::query_as(
-        "SELECT COALESCE(SUM(actions), 0)::float8, COALESCE(MAX(peak_actions_per_sec), 0)::float8, \
-                COALESCE(SUM(held_back_starter), 0)::float8, COALESCE(SUM(held_back_pro), 0)::float8, \
-                COALESCE(SUM(held_back_scale), 0)::float8 \
+    let (actions, peak): (f64, f64) = sqlx::query_as(
+        "SELECT COALESCE(SUM(actions), 0)::float8, COALESCE(MAX(peak_actions_per_sec), 0)::float8 \
          FROM account_traffic_hourly WHERE account_id = $1 AND hour_start >= $2 AND hour_start < $3",
     )
     .bind(account_id)
@@ -333,11 +352,7 @@ pub async fn summary(
     .fetch_one(pool)
     .await?;
     let halves = |actions: f64| (actions * 2.0).round().max(0.0) as u64;
-    Ok(Traffic {
-        half_actions: halves(actions),
-        peak_half_actions: halves(peak),
-        held_back: [halves(starter), halves(pro), halves(scale)],
-    })
+    Ok(Traffic { half_actions: halves(actions), peak_half_actions: halves(peak) })
 }
 
 /// Delete hourly traffic older than [`RETENTION_DAYS`].
@@ -359,91 +374,63 @@ mod tests {
         Utc.with_ymd_and_hms(2026, 11, 29, h, m, s).unwrap()
     }
 
-    /// Requests of `usage`, `per_sec` a second for `seconds` seconds from
-    /// each start, run through a meter and added up.
-    fn traffic(usage: Usage, per_sec: u64, seconds: i64, starts: &[DateTime<Utc>]) -> Traffic {
-        let meter = TrafficMeter::default();
-        let mut last = at(0, 0, 0);
-        for start in starts {
-            for s in 0..seconds {
-                last = *start + TimeDelta::seconds(s);
-                for _ in 0..per_sec {
-                    meter.record("a", usage, last);
-                }
-            }
-        }
-        let mut total = Traffic::default();
-        for (_, _, hour) in meter.take_batch(last + TimeDelta::seconds(1)) {
-            total.merge(&hour);
-        }
-        total
-    }
+    #[test]
+    fn the_plan_is_matched_on_the_95th_percentile_hour() {
+        // Quiet (or no) traffic: Basic, the floor.
+        assert_eq!(matched_plan(&[]), Plan::Basic);
+        assert_eq!(matched_plan(&[0.0; 120]), Plan::Basic);
+        // Exactly on Basic's line still fits it.
+        assert_eq!(matched_plan(&[3_600.0; 120]), Plan::Basic);
+        assert_eq!(matched_plan(&[3_601.0; 120]), Plan::Startup);
+        assert_eq!(matched_plan(&[18_001.0; 120]), Plan::Scale);
+        assert_eq!(matched_plan(&[1e9; 120]), Plan::Scale, "nothing above Scale");
 
-    fn days(n: i64) -> Vec<DateTime<Utc>> {
-        (0..n).map(|d| at(9, 0, 0) + TimeDelta::days(d)).collect()
+        // A launch spike: 5 hours at 50,000 in 120 is under 5%, so it doesn't
+        // count; the other hours fit Basic.
+        let mut spike = vec![1_000.0; 120];
+        spike[..5].fill(50_000.0);
+        assert_eq!(matched_plan(&spike), Plan::Basic);
+        // Seven busy hours are over 5%: the 95th percentile hour is busy.
+        spike[..7].fill(50_000.0);
+        assert_eq!(matched_plan(&spike), Plan::Scale);
     }
 
     #[test]
-    fn the_smallest_plan_whose_limits_hold_nothing_back_is_picked() {
-        // A quiet trial (or none at all) fits Starter.
-        assert_eq!(fitting_plan(&Traffic::default()), Plan::Starter);
-        let steady = traffic(Usage::Grant, 2, 3 * 3_600, &days(1));
-        assert_eq!((fitting_plan(&steady), steady.held_back(Plan::Starter)), (Plan::Starter, 0.0), "Starter's normal rate");
-
-        // A short burst at Starter's burst fits its burst budget (36 s × 18).
-        let short = traffic(Usage::Grant, 20, 30, &days(7));
-        assert_eq!(fitting_plan(&short), Plan::Starter);
-
-        // A 10-minute job at 20/s once a day is above Starter's normal rate
-        // for 1% of the week, but its burst budget runs out after ~36 s of
-        // each run, and the rest would be held back to 2/s.
-        let job = traffic(Usage::Grant, 20, 600, &days(7));
-        assert!(job.held_back(Plan::Starter) > 7.0 * 9_000.0, "{job:?}");
-        assert_eq!((fitting_plan(&job), job.held_back(Plan::Pro)), (Plan::Pro, 0.0));
-
-        // One second over Starter's burst of 20.
-        let spike = traffic(Usage::Grant, 21, 1, &days(1));
-        assert_eq!((spike.held_back(Plan::Starter), fitting_plan(&spike)), (1.0, Plan::Pro));
-        let spike = traffic(Usage::Grant, 251, 1, &days(1));
-        assert_eq!(fitting_plan(&spike), Plan::Scale, "over Pro's burst of 250");
-        // Nothing fits: Scale, the largest.
-        let flood = traffic(Usage::Grant, 1_001, 1, &days(1));
-        assert_eq!((fitting_plan(&flood), flood.held_back(Plan::Scale)), (Plan::Scale, 1.0));
-        assert_eq!(flood.peak_actions_per_sec(), 1_001.0);
+    fn a_late_start_is_judged_on_every_hour_of_the_trial() {
+        // The app went live on day 5: 4 busy hours, 116 quiet ones. Counted
+        // over all 120 hours they are a one-off, so Basic; over the busy
+        // hours alone it would have been Scale.
+        let mut hours = vec![0.0; 120];
+        hours[116..].fill(40_000.0);
+        assert_eq!(matched_plan(&hours), Plan::Basic);
+        assert_eq!(matched_plan(&hours[116..]), Plan::Scale);
     }
 
     #[test]
-    fn a_charge_is_one_action_and_its_finish_is_never_held_back() {
-        // 20 charges a second (a reserve and a commit each): Starter's burst,
-        // which its burst budget allows for about 36 s.
-        let charges = |seconds: i64| {
-            let meter = TrafficMeter::default();
-            for s in 0..seconds {
-                let now = at(10, 0, 0) + TimeDelta::seconds(s);
-                for _ in 0..20 {
-                    meter.record("a", Usage::Reserve, now);
-                    meter.record("a", Usage::Finish, now);
-                }
-            }
-            meter.take_batch(at(11, 0, 0))[0].2
-        };
-        let short = charges(30);
-        assert_eq!((short.actions(), short.held_back(Plan::Starter)), (600.0, 0.0), "{short:?}");
-        let long = charges(60);
-        assert!(long.held_back(Plan::Starter) > 0.0, "{long:?}");
-        assert_eq!(long.held_back(Plan::Pro), 0.0);
+    fn percentile_is_by_nearest_rank() {
+        let hours: Vec<f64> = (1..=100).map(f64::from).collect();
+        assert_eq!(percentile(&hours, 0.95), 95.0);
+        assert_eq!(percentile(&hours, 1.0), 100.0);
+        assert_eq!(percentile(&[7.0], 0.95), 7.0);
+        assert_eq!(percentile(&[], 0.95), 0.0);
+    }
 
-        // Finishes alone are never held back, even far above the burst.
+    #[test]
+    fn a_charge_is_one_action() {
         let meter = TrafficMeter::default();
-        for _ in 0..100 {
-            meter.record("a", Usage::Finish, at(10, 0, 0));
+        for s in 0..30 {
+            let now = at(10, 0, 0) + TimeDelta::seconds(s);
+            for _ in 0..20 {
+                meter.record("a", Usage::Reserve, now);
+                meter.record("a", Usage::Finish, now);
+            }
         }
-        let t = meter.take_batch(at(10, 0, 1))[0].2;
-        assert_eq!((t.actions(), t.held_back(Plan::Starter)), (50.0, 0.0));
+        let t = meter.take_batch(at(11, 0, 0))[0].2;
+        assert_eq!((t.actions(), t.peak_actions_per_sec()), (600.0, 20.0));
     }
 
     fn one(halves: u64) -> Traffic {
-        Traffic { half_actions: halves, peak_half_actions: halves, held_back: [0; 3] }
+        Traffic { half_actions: halves, peak_half_actions: halves }
     }
 
     #[test]

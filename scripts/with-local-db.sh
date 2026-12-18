@@ -14,6 +14,6 @@
 # never sees the Supabase connection string.
 set -euo pipefail
 
-export DATABASE_URL="${TEST_DATABASE_URL:-postgres://postgres:postgres@localhost:5432/tokenledger}"
+export DATABASE_URL="${TEST_DATABASE_URL:-postgres://postgres:postgres@localhost:5432/strictledger}"
 export DATABASE_MAX_CONNECTIONS="${LOCAL_DATABASE_MAX_CONNECTIONS:-20}"
 exec "$@"

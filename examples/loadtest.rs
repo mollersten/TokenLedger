@@ -1,4 +1,4 @@
-//! HTTP load generator for the TokenLedger API.
+//! HTTP load generator for the StrictLedger API.
 //!
 //! Start the server in release mode on the local database first
 //! (`scripts/with-local-db.sh cargo run --release`; plain `cargo run` uses
@@ -31,7 +31,7 @@ use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-const DEFAULT_DB_URL: &str = "postgres://postgres:postgres@localhost:5432/tokenledger";
+const DEFAULT_DB_URL: &str = "postgres://postgres:postgres@localhost:5432/strictledger";
 const SEED_BALANCE: i64 = 1_000_000_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -462,7 +462,7 @@ async fn main() {
     }
 
     println!(
-        "TokenLedger load test  run={run_id}  account={}  url={}  duration={:?}/scenario",
+        "StrictLedger load test  run={run_id}  account={}  url={}  duration={:?}/scenario",
         account.id, args.url, args.duration
     );
     let fixture = seed(&ctx, &prefix, args.tenants, args.expiring).await;

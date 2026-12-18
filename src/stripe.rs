@@ -34,16 +34,16 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 /// The Stripe prices (monthly, USD) of the plans billed automatically.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Prices {
-    pub starter: String,
-    pub pro: String,
+    pub basic: String,
+    pub startup: String,
     pub scale: String,
 }
 
 impl Prices {
     pub fn of(&self, plan: Plan) -> Option<&str> {
         match plan {
-            Plan::Starter => Some(&self.starter),
-            Plan::Pro => Some(&self.pro),
+            Plan::Basic => Some(&self.basic),
+            Plan::Startup => Some(&self.startup),
             Plan::Scale => Some(&self.scale),
             Plan::Free | Plan::Trial | Plan::Paid => None,
         }
@@ -116,6 +116,26 @@ pub struct Subscription {
     pub id: String,
     /// The plan of its first item's price, if it is one of ours.
     pub plan: Option<Plan>,
+    /// Its one item (`si_…`): a price change replaces that item's price.
+    pub item_id: Option<String>,
+    /// The billing period it is in (in this API version, on the item).
+    pub period: Option<Period>,
+}
+
+/// A subscription's current billing period.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Period {
+    pub start: DateTime<Utc>,
+    pub end: DateTime<Utc>,
+}
+
+impl Period {
+    /// From a subscription item (or, in older API versions, the
+    /// subscription itself).
+    pub fn of(value: &Value) -> Option<Self> {
+        let at = |field: &str| value[field].as_i64().and_then(|secs| DateTime::from_timestamp(secs, 0));
+        Some(Self { start: at("current_period_start")?, end: at("current_period_end")? })
+    }
 }
 
 pub struct Stripe {
@@ -248,8 +268,53 @@ impl Stripe {
     }
 
     fn subscription(&self, sub: &Value) -> Subscription {
-        let price = sub["items"]["data"][0]["price"]["id"].as_str().unwrap_or_default();
-        Subscription { id: sub["id"].as_str().unwrap_or_default().to_owned(), plan: self.config.prices.plan_of(price) }
+        let item = &sub["items"]["data"][0];
+        let price = item["price"]["id"].as_str().unwrap_or_default();
+        Subscription {
+            id: sub["id"].as_str().unwrap_or_default().to_owned(),
+            plan: self.config.prices.plan_of(price),
+            item_id: item["id"].as_str().map(str::to_owned),
+            period: Period::of(item).or_else(|| Period::of(sub)),
+        }
+    }
+
+    /// A subscription by id.
+    pub async fn get_subscription(&self, subscription: &str) -> Result<Subscription, StripeError> {
+        let sub = self.call(Method::GET, &format!("/v1/subscriptions/{subscription}"), &Vec::new(), None).await?;
+        Ok(self.subscription(&sub))
+    }
+
+    /// Move a subscription to `plan`'s price from its next invoice, with no
+    /// proration: the current period stays as paid. The price goes on the
+    /// subscription's existing item (`item_id`); a price without the item id
+    /// would add a second item and bill both.
+    pub async fn change_subscription_price(
+        &self,
+        subscription: &str,
+        item_id: &str,
+        plan: Plan,
+        idempotency_key: &str,
+    ) -> Result<Subscription, StripeError> {
+        let price = self
+            .config
+            .prices
+            .of(plan)
+            .ok_or_else(|| StripeError::Api { status: 400, message: format!("no Stripe price for the {plan} plan") })?;
+        let form = vec![
+            ("items[0][id]", item_id.to_owned()),
+            ("items[0][price]", price.to_owned()),
+            ("proration_behavior", "none".to_owned()),
+            ("metadata[plan]", plan.as_str().to_owned()),
+        ];
+        let sub =
+            self.call(Method::POST, &format!("/v1/subscriptions/{subscription}"), &form, Some(idempotency_key)).await?;
+        let changed = self.subscription(&sub);
+        if changed.plan != Some(plan) {
+            return Err(StripeError::Unavailable(format!(
+                "subscription {subscription} is not on the {plan} price after the change"
+            )));
+        }
+        Ok(changed)
     }
 
     /// Subscribe the customer to `plan`, charging the first month at once
@@ -276,8 +341,8 @@ impl Stripe {
             ("metadata[plan]", plan.as_str().to_owned()),
         ];
         let sub = self.call(Method::POST, "/v1/subscriptions", &form, Some(idempotency_key)).await?;
-        let id = text(&sub, "id")?;
-        Ok(Subscription { id, plan: Some(plan) })
+        text(&sub, "id")?;
+        Ok(Subscription { plan: Some(plan), ..self.subscription(&sub) })
     }
 
     /// Pay an open invoice (a failed renewal) with `payment_method`.
@@ -396,8 +461,8 @@ mod tests {
 
     #[test]
     fn prices_map_to_plans() {
-        let prices = Prices { starter: "price_s".into(), pro: "price_p".into(), scale: "price_x".into() };
-        assert_eq!(prices.of(Plan::Pro), Some("price_p"));
+        let prices = Prices { basic: "price_b".into(), startup: "price_s".into(), scale: "price_x".into() };
+        assert_eq!(prices.of(Plan::Startup), Some("price_s"));
         assert_eq!(prices.of(Plan::Trial), None);
         assert_eq!(prices.plan_of("price_x"), Some(Plan::Scale));
         assert_eq!(prices.plan_of("price_other"), None);
@@ -409,7 +474,7 @@ mod tests {
             api_base: DEFAULT_API_BASE.into(),
             secret_key: "sk_live_secret".into(),
             webhook_secret: "whsec_secret".into(),
-            prices: Prices { starter: "a".into(), pro: "b".into(), scale: "c".into() },
+            prices: Prices { basic: "a".into(), startup: "b".into(), scale: "c".into() },
         };
         let shown = format!("{config:?}");
         assert!(!shown.contains("secret"), "{shown}");

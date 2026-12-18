@@ -113,10 +113,10 @@ async fn moving_an_account_to_the_trial_plan_gives_it_a_trial_window() {
     let days = (ends - chrono::Utc::now()).num_days();
     assert!((6..=7).contains(&days), "trial ends in {days} days");
     // A trial runs on the Scale plan's limits.
-    let scale = accounts::Plan::Scale.speed().unwrap();
+    let scale = accounts::Plan::Scale.limits().unwrap();
     assert_eq!(
-        (account.rate_limit_per_sec, account.burst_per_sec, account.read_rate_limit_per_sec),
-        (scale.actions_per_sec, Some(scale.burst_per_sec), Some(scale.reads_per_sec))
+        (account.sustained_per_min, account.flex_per_min, account.flex_burst_size, account.read_rate_limit_per_sec),
+        (Some(scale.sustained_per_min), Some(scale.flex_per_min), Some(scale.flex_burst), Some(scale.reads_per_sec))
     );
 }
 

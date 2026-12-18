@@ -18,7 +18,8 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::{
-    AppState, accounts,
+    AppState,
+    accounts::{self, Mode, Plan},
     auth::{self, AuthContext},
     error::ApiError,
     idempotency, import, ledger,
@@ -302,17 +303,48 @@ async fn import_tenants(
 // Account settings
 // ---------------------------------------------------------------------------
 
-fn settings_body(item_retention_days: Option<i32>) -> Json<Value> {
-    Json(json!({ "item_retention_days": item_retention_days }))
+/// The mode a plan fixes: none on a test account or the custom plan, Hard
+/// Cap on the free plan (except its grace period) and Flex on a trial.
+/// `None` on Basic, Startup and Scale, where the owner chooses.
+fn fixed_mode(caller: &AuthContext) -> Option<Option<Mode>> {
+    match caller.plan {
+        _ if caller.is_test || caller.sustained_per_min.is_none() => Some(None),
+        Plan::Free => Some(Some(Mode::HardCap)),
+        Plan::Trial => Some(Some(Mode::Flex)),
+        _ => None,
+    }
+}
+
+/// The account's mode as it applies now (`null` for none).
+fn settings_mode(caller: &AuthContext, stored: Mode) -> Value {
+    json!(fixed_mode(caller).unwrap_or(Some(stored)).map(Mode::as_str))
+}
+
+fn settings_body(item_retention_days: Option<i32>, mode: Value) -> Json<Value> {
+    Json(json!({ "item_retention_days": item_retention_days, "mode": mode }))
 }
 
 async fn get_settings(State(state): State<AppState>, Extension(caller): Caller) -> Result<Json<Value>, ApiError> {
-    Ok(settings_body(accounts::item_retention_days(&state.pool, &caller.account_id).await?))
+    let (days, mode): (Option<i32>, Mode) =
+        sqlx::query_as("SELECT item_retention_days, mode FROM accounts WHERE id = $1")
+            .bind(&caller.account_id)
+            .fetch_one(&state.pool)
+            .await?;
+    Ok(settings_body(days, settings_mode(&caller, mode)))
 }
 
-/// `{"item_retention_days": 90}` makes owned items expire 90 days after they
-/// were bought (the next request for one is charged again); `null` keeps
-/// them forever. Takes effect at once.
+/// - `{"item_retention_days": 90}` makes owned items expire 90 days after they
+///   were bought (the next request for one is charged again); `null` keeps
+///   them forever.
+/// - `{"mode": "flex" | "hard_cap"}` switches the plan's mode: Flex absorbs
+///   spikes up to the plan's Flex rate, Hard Cap refuses above its rate with
+///   a 429 and never changes the plan on its own. On a plan that fixes the
+///   mode (a test key, the free plan, a trial, a custom plan; see
+///   `fixed_mode`) only the mode it has is accepted, and changes nothing.
+///   `null` is the same as leaving it out, so a GET's answer can be sent
+///   back as it is.
+///
+/// Takes effect at once.
 async fn update_settings(
     State(state): State<AppState>,
     Extension(caller): Caller,
@@ -324,20 +356,80 @@ async fn update_settings(
     let Value::Object(map) = value else {
         return Err(invalid("expected an object".to_owned()));
     };
-    if let Some(field) = map.keys().find(|k| k.as_str() != "item_retention_days") {
+    if let Some(field) = map.keys().find(|k| !matches!(k.as_str(), "item_retention_days" | "mode")) {
         return Err(invalid(format!("unknown field `{field}`")));
+    }
+    if map.is_empty() {
+        return Err(invalid(
+            "send item_retention_days (a number of days, or null for forever) and/or mode (flex or hard_cap)"
+                .to_owned(),
+        ));
     }
     let max = accounts::MAX_ITEM_RETENTION_DAYS;
     let days = match map.get("item_retention_days") {
-        None => return Err(invalid("send item_retention_days (a number of days, or null for forever)".to_owned())),
-        Some(Value::Null) => None,
+        None => None,
+        Some(Value::Null) => Some(None),
         Some(v) => match v.as_i64() {
-            Some(d) if (1..=i64::from(max)).contains(&d) => Some(d as i32),
+            Some(d) if (1..=i64::from(max)).contains(&d) => Some(Some(d as i32)),
             _ => return Err(invalid(format!("item_retention_days must be 1-{max} or null"))),
         },
     };
-    accounts::set_item_retention_days(&state.pool, &caller.account_id, days).await?;
-    Ok(settings_body(days))
+    let mut mode = match map.get("mode") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_str().and_then(Mode::parse) {
+            Some(mode) => Some(mode),
+            None => return Err(invalid("mode must be \"flex\" or \"hard_cap\"".to_owned())),
+        },
+    };
+    // On a plan that fixes the mode, sending the mode it has (as GET gave it)
+    // changes nothing; any other is refused.
+    if let Some(wanted) = mode
+        && let Some(fixed) = fixed_mode(&caller)
+    {
+        if fixed == Some(wanted) {
+            mode = None;
+        } else if caller.is_test {
+            return Err(ApiError::unprocessable(
+                "not_available_in_test_mode",
+                "a test account has fixed limits and no mode: change the mode with your live key",
+            ));
+        } else {
+        match caller.plan {
+            _ if caller.sustained_per_min.is_none() => {
+                return Err(ApiError::unprocessable(
+                    "mode_not_available",
+                    "this account is on a custom plan, which has no modes: contact us to change its limits",
+                ));
+            }
+            Plan::Free => {
+                return Err(ApiError::unprocessable(
+                    "mode_not_available",
+                    "the free plan is always in Hard Cap mode: give a card (see X-Card-Url) for a plan with Flex mode",
+                ));
+            }
+            _ => {
+                return Err(ApiError::unprocessable(
+                    "mode_not_available",
+                    "a trial always runs in Flex mode: to be billed in Hard Cap mode at a lower plan, use the account \
+                     page linked in the trial's emails, or change the mode once the trial ends",
+                ));
+            }
+        }
+        }
+    }
+    if let Some(days) = days {
+        accounts::set_item_retention_days(&state.pool, &caller.account_id, days).await?;
+    }
+    if let Some(mode) = mode {
+        accounts::set_mode(&state.pool, &caller.account_id, mode).await?;
+        state.auth.forget_account(&caller.account_id);
+    }
+    let (days, stored_mode): (Option<i32>, Mode) =
+        sqlx::query_as("SELECT item_retention_days, mode FROM accounts WHERE id = $1")
+            .bind(&caller.account_id)
+            .fetch_one(&state.pool)
+            .await?;
+    Ok(settings_body(days, settings_mode(&caller, stored_mode)))
 }
 
 // ---------------------------------------------------------------------------

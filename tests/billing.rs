@@ -1,7 +1,8 @@
 //! The account lifecycle against a fake Stripe (see `common::fake_stripe`):
 //! the card link during the grace period, the trial a card starts, the plan
 //! picked from the trial's traffic when it ends, failed payments, and the
-//! webhook's checks. Local database only, like every test here.
+//! webhook's checks. (The trial's quote, billing periods, upgrades and drops
+//! are in `pricing.rs`.) Local database only, like every test here.
 
 mod common;
 
@@ -26,11 +27,15 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 use uuid::Uuid;
 
-/// A free account with a tiny hourly limit (2, 3 during the grace period).
+/// A free account that reaches its hourly line on its 3rd action (which
+/// starts its grace period), with a burst of 3 and a grace rate of 1 action a
+/// minute (burst 1), so tests get there in a few requests.
 fn small_free() -> NewAccount {
     let mut account = NewAccount::free("billing test");
-    account.hourly_request_limit = Some(2);
-    account.grace_hourly_request_limit = Some(3);
+    account.burst_size = Some(3);
+    account.hourly_line = Some(3);
+    account.flex_per_min = Some(1);
+    account.flex_burst_size = Some(1);
     account
 }
 
@@ -138,10 +143,10 @@ async fn on_trial(fake: &FakeStripe, card: &str) -> (TestApp, String) {
 }
 
 /// Make the account's trial a full one (started 7 days ago, a minute left)
-/// and write its traffic straight into the history: `peak` actions in its
-/// busiest second, and the actions Starter's, Pro's and Scale's per-second
-/// limits would have held back.
-async fn trial_traffic(app: &TestApp, peak: f64, held_back: [f64; 3]) {
+/// and write its traffic straight into the history: `hours` hours with
+/// `actions` actions each, from its second day on (inside the 5 days its
+/// plan is matched on).
+async fn trial_traffic(app: &TestApp, hours: i32, actions: f64) {
     sqlx::query(
         "UPDATE accounts SET trial_started_at = NOW() - INTERVAL '7 days', \
                 trial_ends_at = NOW() + INTERVAL '1 minute' WHERE id = $1",
@@ -151,15 +156,13 @@ async fn trial_traffic(app: &TestApp, peak: f64, held_back: [f64; 3]) {
     .await
     .unwrap();
     sqlx::query(
-        "INSERT INTO account_traffic_hourly \
-           (account_id, hour_start, actions, peak_actions_per_sec, held_back_starter, held_back_pro, held_back_scale) \
-         VALUES ($1, date_trunc('hour', NOW() - INTERVAL '6 days', 'UTC'), $2, $2, $3, $4, $5)",
+        "INSERT INTO account_traffic_hourly (account_id, hour_start, actions, peak_actions_per_sec) \
+         SELECT $1, date_trunc('hour', NOW() - INTERVAL '6 days', 'UTC') + make_interval(hours => h), $3, $3 / 60 \
+         FROM generate_series(0, $2 - 1) AS h",
     )
     .bind(&app.account_id)
-    .bind(peak)
-    .bind(held_back[0])
-    .bind(held_back[1])
-    .bind(held_back[2])
+    .bind(hours)
+    .bind(actions)
     .execute(&app.pool)
     .await
     .unwrap();
@@ -193,7 +196,8 @@ async fn the_grace_period_hands_out_a_card_link_to_a_checkout_page() {
         assert_eq!(res.status, StatusCode::OK);
         assert_eq!(header(&res, HEADER_CARD_URL), None, "no card link while within the plan");
     }
-    // Going over starts the grace period: the trial, and where to give a card.
+    // Reaching the hourly line starts the grace period: the trial, and
+    // where to give a card.
     let res = app.grant_raw(&tenant, 1).await;
     assert_eq!(res.status, StatusCode::OK);
     assert_eq!(header(&res, HEADER_UPGRADE_TO), Some("trial"));
@@ -201,12 +205,13 @@ async fn the_grace_period_hands_out_a_card_link_to_a_checkout_page() {
     // Reads carry it too, and so do refusals, with the link in the message.
     let res = app.get(&format!("/v1/tenants/{tenant}/wallet")).await;
     assert_eq!(header(&res, HEADER_CARD_URL), Some(card_url.as_str()));
+    assert_eq!(app.grant_raw(&tenant, 1).await.status, StatusCode::OK, "the grace bucket starts full");
     let res = app.grant_raw(&tenant, 1).await;
     assert_eq!(res.status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(header(&res, HEADER_CARD_URL), Some(card_url.as_str()));
     let message = res.body["message"].as_str().unwrap();
     assert!(message.contains(&format!("give a card at {card_url}")), "{message}");
-    assert!(message.contains("Starter $19, Pro $97 or Scale $247 a month"), "{message}");
+    assert!(message.contains("Basic $19, Startup $79 or Scale $349 a month"), "{message}");
 
     // The link makes a Stripe customer and a Checkout page that saves a card.
     let (status, location, _) = browse(&app, &format!("/billing/card/{token}")).await;
@@ -270,7 +275,8 @@ async fn a_saved_card_starts_the_trial_once() {
     assert_eq!(a.plan, Plan::Trial);
     assert!(close_to(a.trial_started_at, Utc::now()));
     assert!(close_to(a.trial_ends_at, Utc::now() + TimeDelta::days(7)));
-    assert_eq!((a.rate_limit_per_sec, a.burst_per_sec, a.hourly_request_limit), (Some(300), Some(1_000), None));
+    assert_eq!((a.sustained_per_min, a.flex_per_min, a.flex_burst_size), (Some(1_800), Some(3_600), Some(7_500)));
+    assert_eq!((a.rate_limit_per_sec, a.hourly_request_limit), (None, None));
     assert!(a.grace_ends_at.unwrap() <= Utc::now(), "the trial ends the grace period");
     let row = billing_row(&app).await;
     assert_eq!(row.payment_method_id.as_deref(), Some(GOOD_CARD));
@@ -281,7 +287,7 @@ async fn a_saved_card_starts_the_trial_once() {
     // Every response now says when the trial ends and the plan it heads for.
     let res = app.grant_raw(&tenant, 1).await;
     assert_eq!(res.status, StatusCode::OK);
-    assert_eq!(header(&res, HEADER_UPGRADE_TO), Some("starter"));
+    assert_eq!(header(&res, HEADER_UPGRADE_TO), Some("basic"));
     assert_eq!(header(&res, HEADER_TRIAL_ENDS).unwrap().parse::<i64>().unwrap(), a.trial_ends_at.unwrap().timestamp());
     assert_eq!(header(&res, HEADER_CARD_URL), None);
 
@@ -307,22 +313,28 @@ async fn leave_no_trial(app: &TestApp) {
 async fn when_the_trial_ends_the_account_moves_to_the_plan_its_traffic_fits() {
     let fake = FakeStripe::start().await;
     let (app, customer) = on_trial(&fake, GOOD_CARD).await;
-    // Starter's limits would have held back 500 actions, Pro's none: Pro.
-    trial_traffic(&app, 100.0, [500.0, 0.0, 0.0]).await;
+    // 12 hours above Basic's line of 3,600 (over 5% of the hours): its 95th
+    // percentile hour is 10,000, which Startup's 18,000 covers.
+    trial_traffic(&app, 12, 10_000.0).await;
     let res = app.grant_raw(&unique_tenant("cus_after"), 1).await;
-    assert_eq!(header(&res, HEADER_UPGRADE_TO), Some("pro"), "the plan the traffic so far fits");
+    assert_eq!(header(&res, HEADER_UPGRADE_TO), Some("startup"), "the plan the traffic so far fits");
 
     let stats = end_trial(&app).await;
     assert_eq!(stats, PassStats { billed: 1, ..PassStats::default() });
     let a = account(&app).await;
-    assert_eq!(a.plan, Plan::Pro);
-    assert_eq!((a.rate_limit_per_sec, a.burst_per_sec, a.read_rate_limit_per_sec), (Some(25), Some(250), Some(250)));
+    assert_eq!((a.plan, a.mode), (Plan::Startup, accounts::Mode::Flex));
+    assert_eq!((a.sustained_per_min, a.burst_size, a.read_rate_limit_per_sec), (Some(300), Some(750), Some(250)));
     let row = billing_row(&app).await;
-    assert_eq!(row.billed_plan.as_deref(), Some("pro"));
+    assert_eq!(row.billed_plan.as_deref(), Some("startup"));
     let subs = fake.subscriptions();
     assert_eq!(subs.len(), 1);
-    assert_eq!((subs[0].customer.as_str(), subs[0].price.as_str()), (customer.as_str(), "price_pro"));
+    assert_eq!((subs[0].customer.as_str(), subs[0].price.as_str()), (customer.as_str(), "price_startup"));
     assert_eq!(row.subscription_id.as_deref(), Some(subs[0].id.as_str()));
+    // Its item and billing period are kept, for upgrades and drops.
+    let b = billing::account_billing(&app.pool, &app.account_id).await.unwrap().unwrap();
+    assert_eq!(b.subscription_item_id.as_deref(), Some(subs[0].item_id.as_str()));
+    assert_eq!(b.period_start.map(|t| t.timestamp()), Some(subs[0].period_start));
+    assert_eq!(b.period_end.map(|t| t.timestamp()), Some(subs[0].period_end));
     let created = &fake.requests(Method::POST, "/v1/subscriptions")[0];
     assert_eq!(created.form["payment_behavior"], "error_if_incomplete");
     assert_eq!(created.form["metadata[account_id]"], app.account_id);
@@ -338,18 +350,18 @@ async fn when_the_trial_ends_the_account_moves_to_the_plan_its_traffic_fits() {
 }
 
 #[tokio::test]
-async fn a_quiet_trial_ends_on_starter_and_a_busy_one_on_scale() {
+async fn a_quiet_trial_ends_on_basic_and_a_busy_one_on_scale() {
     let fake = FakeStripe::start().await;
     let (quiet, _) = on_trial(&fake, GOOD_CARD).await;
     end_trial(&quiet).await;
-    assert_eq!(account(&quiet).await.plan, Plan::Starter);
+    assert_eq!(account(&quiet).await.plan, Plan::Basic);
 
     let (busy, _) = on_trial(&fake, GOOD_CARD).await;
-    trial_traffic(&busy, 1_200.0, [9_000.0, 9_000.0, 9_000.0]).await;
+    trial_traffic(&busy, 40, 200_000.0).await;
     end_trial(&busy).await;
     assert_eq!(account(&busy).await.plan, Plan::Scale, "nothing fits: the largest plan");
     let prices: Vec<String> = fake.subscriptions().into_iter().map(|s| s.price).collect();
-    assert_eq!(prices, ["price_starter", "price_scale"]);
+    assert_eq!(prices, ["price_basic", "price_scale"]);
 }
 
 #[tokio::test]
@@ -359,15 +371,15 @@ async fn a_declined_first_charge_leaves_48_hours_to_give_a_working_card() {
     let stats = end_trial(&app).await;
     assert_eq!(stats, PassStats { declined: 1, ..PassStats::default() });
     let a = account(&app).await;
-    assert_eq!(a.plan, Plan::Starter, "the plan it fits, kept while the payment is due");
+    assert_eq!(a.plan, Plan::Basic, "the plan it fits, kept while the payment is due");
     let row = billing_row(&app).await;
-    assert_eq!((row.billed_plan.as_deref(), row.subscription_id.as_deref()), (Some("starter"), None));
+    assert_eq!((row.billed_plan.as_deref(), row.subscription_id.as_deref()), (Some("basic"), None));
     assert!(close_to(row.payment_due_by, Utc::now() + TimeDelta::hours(48)));
 
     let token = card_token(&app).await;
     let res = app.grant_raw(&unique_tenant("cus_due"), 1).await;
     assert_eq!(res.status, StatusCode::OK);
-    assert_eq!(header(&res, HEADER_UPGRADE_TO), Some("starter"));
+    assert_eq!(header(&res, HEADER_UPGRADE_TO), Some("basic"));
     assert_eq!(header(&res, HEADER_CARD_URL), Some(format!("{PUBLIC_URL}/billing/card/{token}").as_str()));
     assert_eq!(
         header(&res, HEADER_PAYMENT_DUE_BY).unwrap().parse::<i64>().unwrap(),
@@ -387,7 +399,9 @@ async fn a_declined_first_charge_leaves_48_hours_to_give_a_working_card() {
     assert_eq!(row.payment_due_by, None);
     assert!(row.subscription_id.is_some());
     assert_eq!(fake.subscriptions().len(), 1);
-    assert_eq!(account(&app).await.plan, Plan::Starter);
+    assert_eq!(account(&app).await.plan, Plan::Basic);
+    let b = billing::account_billing(&app.pool, &app.account_id).await.unwrap().unwrap();
+    assert!(b.subscription_item_id.is_some() && b.period_end.is_some(), "the retried subscription is kept whole");
     let res = app.grant_raw(&unique_tenant("cus_due"), 1).await;
     assert_eq!(header(&res, HEADER_PAYMENT_DUE_BY), None);
 }
@@ -414,7 +428,7 @@ async fn no_working_card_in_48_hours_moves_the_account_to_free() {
     let stats = billing::run_for_account(&app.state, &app.account_id).await.unwrap();
     assert_eq!(stats, PassStats { overdue_to_free: 1, ..PassStats::default() });
     let a = account(&app).await;
-    assert_eq!((a.plan, a.hourly_request_limit), (Plan::Free, Some(120)));
+    assert_eq!((a.plan, a.sustained_per_min, a.hourly_request_limit), (Plan::Free, Some(5), None));
     let row = billing_row(&app).await;
     assert_eq!((row.billed_plan, row.payment_due_by), (None, None));
     // Never refused outright: it carries on within the free plan.
@@ -498,7 +512,7 @@ async fn an_account_gets_one_trial() {
     assert!(!body.contains("Nothing is charged"), "{body}");
     let stats = billing::run_for_account(&app.state, &app.account_id).await.unwrap();
     assert_eq!(stats.billed, 1);
-    assert_eq!(account(&app).await.plan, Plan::Starter);
+    assert_eq!(account(&app).await.plan, Plan::Basic);
 }
 
 #[tokio::test]
@@ -522,7 +536,7 @@ async fn wrong_stripe_prices_charge_nothing() {
     for wrong in ["amount", "every 3 months"] {
         let fake = FakeStripe::start().await;
         match wrong {
-            "amount" => fake.set_price("price_pro", 9_900),
+            "amount" => fake.set_price("price_startup", 9_900),
             _ => fake.set_price_every("price_scale", 3),
         }
         let (app, _) = on_trial(&fake, GOOD_CARD).await;
@@ -561,7 +575,7 @@ async fn a_subscription_still_running_in_stripe_is_not_doubled() {
     let fake = FakeStripe::start().await;
     let (app, customer) = on_trial(&fake, GOOD_CARD).await;
     // Past due, from an earlier attempt: billing again would charge twice.
-    let old = fake.add_subscription(&customer, "price_starter", "past_due");
+    let old = fake.add_subscription(&customer, "price_basic", "past_due");
     assert_eq!(end_trial(&app).await.billed, 1);
     assert!(fake.requests(Method::POST, "/v1/subscriptions").is_empty());
     assert_eq!(billing_row(&app).await.subscription_id.as_deref(), Some(old.as_str()));
@@ -582,18 +596,18 @@ async fn a_suspended_account_is_not_billed_until_it_is_active_again() {
 async fn traffic_still_in_memory_counts_when_the_trial_ends() {
     let fake = FakeStripe::start().await;
     let (app, _) = on_trial(&fake, GOOD_CARD).await;
-    // 30 actions in one second, not yet written out: more than Starter's
-    // burst of 20, so the trial fits Pro.
+    // 5,000 actions in the trial's one hour so far, not yet written out:
+    // more than Basic's line of 3,600, so the trial fits Startup.
     let second = Utc::now() - TimeDelta::seconds(1);
-    for _ in 0..30 {
+    for _ in 0..5_000 {
         app.state.traffic.record(&app.account_id, Usage::Grant, second);
     }
     assert_eq!(end_trial(&app).await.billed, 1);
-    assert_eq!(account(&app).await.plan, Plan::Pro);
+    assert_eq!(account(&app).await.plan, Plan::Startup);
 }
 
 #[tokio::test]
-async fn traffic_is_recorded_per_hour_as_the_per_second_limits_count_it() {
+async fn traffic_is_recorded_per_hour_as_the_rate_limits_count_it() {
     let app = TestApp::spawn().await;
     let tenant = unique_tenant("cus_traffic");
     for _ in 0..3 {

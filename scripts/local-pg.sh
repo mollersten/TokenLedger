@@ -6,7 +6,7 @@
 #   scripts/local-pg.sh status
 #   scripts/local-pg.sh reset    # stop, delete all data, start fresh
 #
-# Matches docker-compose.yml: postgres://postgres:postgres@localhost:5432/tokenledger
+# Matches docker-compose.yml: postgres://postgres:postgres@localhost:5432/strictledger
 # Data lives in backend/.pgdata (git-ignored). Uses Homebrew's postgresql@16.
 set -euo pipefail
 export LC_ALL=C LANG=C
@@ -15,7 +15,7 @@ PG_BIN="${PG_BIN:-/opt/homebrew/opt/postgresql@16/bin}"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 PGDATA="$ROOT/.pgdata"
 PORT="${PGPORT:-5432}"
-DB_NAME="tokenledger"
+DB_NAME="strictledger"
 
 init() {
   [ -f "$PGDATA/PG_VERSION" ] && return

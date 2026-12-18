@@ -3,7 +3,7 @@
 //! Per request, in order (none of these rejections are cached for idempotent
 //! replay):
 //!
-//! 1. `Authorization: Bearer tl_live_…` must be present and well-formed (401).
+//! 1. `Authorization: Bearer sl_live_…` must be present and well-formed (401).
 //! 2. The key's SHA-256 hash must match an unrevoked key (401). Lookups are
 //!    cached in memory for [`DEFAULT_AUTH_CACHE_TTL`], so revocations, status,
 //!    plan and limit changes take effect within that window.
@@ -77,7 +77,7 @@ use tokio::task::JoinHandle;
 
 use crate::{
     AppState,
-    accounts::{self, KEY_LEN, KEY_PREFIX, Plan, TEST_KEY_PREFIX, TRIAL_DAYS, hash_secret, price_list},
+    accounts::{self, Mode, Plan, TRIAL_DAYS, hash_secret, price_list},
     billing::Billing,
     error::ApiError,
     traffic::{self, TrafficMeter},
@@ -107,11 +107,26 @@ pub struct AuthContext {
     pub burst_per_sec: Option<i32>,
     /// Reads per second.
     pub read_rate_limit_per_sec: Option<i32>,
+    /// A standard plan's per-minute limits (see [`accounts::Limits`]);
+    /// `None` on the custom plan, which uses the per-second limits above.
+    pub sustained_per_min: Option<i32>,
+    pub burst_size: Option<i32>,
+    pub flex_per_min: Option<i32>,
+    pub flex_burst_size: Option<i32>,
+    pub hourly_line: Option<i32>,
+    pub mode: Mode,
+    /// A tier change waiting for its date (see [`crate::billing`]).
+    pub pending_plan: Option<Plan>,
+    pub pending_plan_at: Option<DateTime<Utc>>,
+    /// When this period's upgrade email went out, and whether the owner
+    /// declined it.
+    pub upgrade_notice_at: Option<DateTime<Utc>>,
+    pub upgrade_declined: bool,
     /// The account's part of its card link (see [`Billing::card_url`]).
     pub card_token: String,
     /// Set while a charge has failed: a working card is needed by then.
     pub payment_due_by: Option<DateTime<Utc>>,
-    /// A test account (reached with a `tl_test_` key): never billed, never
+    /// A test account (reached with a `sl_test_` key): never billed, never
     /// prompted to upgrade.
     pub is_test: bool,
     /// A card is on file (see [`crate::billing`]). Every trial has one: it
@@ -203,6 +218,8 @@ impl AuthCache {
                     a.trial_started_at, a.trial_ends_at, \
                     a.monthly_request_limit, a.hourly_request_limit, a.grace_hourly_request_limit, \
                     a.grace_ends_at, a.max_tenants, a.rate_limit_per_sec, a.burst_per_sec, a.read_rate_limit_per_sec, \
+                    a.sustained_per_min, a.burst_size, a.flex_per_min, a.flex_burst_size, a.hourly_line, a.mode, \
+                    a.pending_plan, a.pending_plan_at, a.upgrade_notice_at, a.upgrade_declined, \
                     a.card_token, b.payment_due_by, COALESCE(b.payment_method_id IS NOT NULL, FALSE) AS has_card, \
                     (a.live_account_id IS NOT NULL) AS is_test, \
                     $2::timestamptz AS usage_hour, COALESCE(h.request_count, 0) AS hourly_usage_at_lookup, \
@@ -223,11 +240,18 @@ impl AuthCache {
         .await?;
         if let Some(c) = ctx.as_mut()
             && c.plan == Plan::Trial
+            && c.pending_plan.is_none()
             && let Some(ends) = c.trial_ends_at
         {
             let starts = c.trial_started_at.unwrap_or(ends - TimeDelta::days(TRIAL_DAYS));
-            let so_far = traffic::summary(pool, &c.account_id, starts, ends).await?;
-            c.plan_after_trial = Some(traffic::fitting_plan(&so_far));
+            // As billing will match it: on the trial's first 5 days while it
+            // runs, and (with no quote) on all of it once it has ended.
+            let matched = if ends <= now {
+                traffic::match_between(pool, &c.account_id, starts, ends).await?
+            } else {
+                traffic::trial_match(pool, &c.account_id, starts, now).await?
+            };
+            c.plan_after_trial = Some(matched.plan);
         }
         let ctx = ctx.map(Arc::new);
 
@@ -264,9 +288,14 @@ impl AuthCache {
     fn record_grace(&self, ctx: &AuthContext, ends: Option<DateTime<Utc>>) -> Arc<AuthContext> {
         let apply = |c: &AuthContext| {
             let mut c = c.clone();
-            c.grace_ends_at = ends;
-            if ends.is_none() {
-                c.grace_hourly_request_limit = None;
+            match ends {
+                Some(ends) => c.grace_ends_at = Some(ends),
+                // No grace period for this account: mark it used, so this
+                // process stops asking.
+                None => {
+                    c.grace_hourly_request_limit = None;
+                    c.grace_ends_at = Some(DateTime::UNIX_EPOCH);
+                }
             }
             Arc::new(c)
         };
@@ -282,15 +311,8 @@ impl AuthCache {
 }
 
 // ---------------------------------------------------------------------------
-// Per-account rate limiter (token bucket, burst = one second of traffic)
+// Per-account rate limiter (token buckets)
 // ---------------------------------------------------------------------------
-
-/// Running above the normal rate, up to the burst, is allowed this share of
-/// the time.
-pub const BURST_SHARE: f64 = 0.01;
-/// [`BURST_SHARE`] of an hour: how long an account can burst before it is
-/// back to its normal rate, with the budget refilling while it runs below.
-pub const BURST_SECONDS: f64 = 3_600.0 * BURST_SHARE;
 
 /// One token bucket: refills at `per_sec`, holds `capacity`.
 #[derive(Debug, Clone, Copy)]
@@ -304,6 +326,12 @@ impl Bucket {
     pub fn per_second(per_sec: i32) -> Self {
         let rate = f64::from(per_sec.max(1));
         Self { per_sec: rate, capacity: rate }
+    }
+
+    /// Refills at `per_min` a minute and holds `capacity`. The rate is a
+    /// fraction of a request per second: 5 a minute is one every 12 seconds.
+    pub fn per_minute(per_min: i32, capacity: i32) -> Self {
+        Self { per_sec: f64::from(per_min.max(1)) / 60.0, capacity: f64::from(capacity.max(1)) }
     }
 }
 
@@ -340,11 +368,26 @@ impl RateLimiter {
     /// if any is short. With `may_borrow` a bucket may go down to minus its
     /// capacity.
     pub fn take_all(&self, account_id: &str, buckets: &[Bucket], cost: f64, may_borrow: bool) -> Result<(), Short> {
+        self.take_from(account_id, 0, buckets, cost, may_borrow)
+    }
+
+    /// [`take_all`](Self::take_all), with the buckets kept in the account's
+    /// slots from `first_slot` on: a bucket with other limits (Flex instead
+    /// of Hard Cap, a grace period's) keeps its own tokens, and starts full.
+    pub fn take_from(
+        &self,
+        account_id: &str,
+        first_slot: usize,
+        buckets: &[Bucket],
+        cost: f64,
+        may_borrow: bool,
+    ) -> Result<(), Short> {
         let now = Instant::now();
         let mut state = self.buckets.lock().unwrap_or_else(PoisonError::into_inner);
         let mut short: Option<Short> = None;
         for (i, bucket) in buckets.iter().enumerate() {
-            let (tokens, updated) = state.entry((account_id.to_owned(), i)).or_insert((bucket.capacity, now));
+            let slot = first_slot + i;
+            let (tokens, updated) = state.entry((account_id.to_owned(), slot)).or_insert((bucket.capacity, now));
             *tokens = (*tokens + now.duration_since(*updated).as_secs_f64() * bucket.per_sec).min(bucket.capacity);
             *updated = now;
             let floor = if may_borrow { -bucket.capacity } else { 0.0 };
@@ -359,7 +402,7 @@ impl RateLimiter {
             return Err(short);
         }
         for i in 0..buckets.len() {
-            if let Some((tokens, _)) = state.get_mut(&(account_id.to_owned(), i)) {
+            if let Some((tokens, _)) = state.get_mut(&(account_id.to_owned(), first_slot + i)) {
                 *tokens -= cost;
             }
         }
@@ -367,23 +410,46 @@ impl RateLimiter {
     }
 }
 
-/// The action budgets for an account with this normal rate and burst: the
-/// burst (the most in any one second) and, when the burst is above the normal
-/// rate, a budget that refills at the normal rate and holds
-/// [`BURST_SECONDS`] of bursting. Empty when the account has neither.
-pub fn action_buckets(normal_per_sec: Option<i32>, burst_per_sec: Option<i32>) -> Vec<Bucket> {
-    match (normal_per_sec, burst_per_sec.or(normal_per_sec)) {
-        (_, None) => Vec::new(),
-        (None, Some(burst)) => vec![Bucket::per_second(burst)],
-        (Some(normal), Some(burst)) if burst <= normal => vec![Bucket::per_second(normal)],
-        (Some(normal), Some(burst)) => {
-            let normal = f64::from(normal.max(1));
-            vec![
-                Bucket::per_second(burst),
-                Bucket { per_sec: normal, capacity: BURST_SECONDS * (f64::from(burst) - normal) },
-            ]
-        }
+/// The one bucket an account's actions are taken from; `None` when nothing
+/// limits them.
+///
+/// - A standard plan (per-minute limits): Hard Cap mode runs the sustained
+///   rate and burst, Flex mode the Flex rate and burst. Free is always Hard
+///   Cap, except during its grace period (`in_grace`), which runs its Flex
+///   bucket.
+/// - The custom plan and test accounts: refills at `rate_limit_per_sec` and
+///   holds `burst_per_sec` (either alone stands for both).
+pub fn action_bucket(ctx: &AuthContext, in_grace: bool) -> Option<Bucket> {
+    action_slot(ctx, in_grace).map(|(_, bucket)| bucket)
+}
+
+/// [`action_bucket`], with the limiter slot it is kept in: 0 for the Hard Cap
+/// (or custom) bucket, 1 for the Flex one, so each keeps its own tokens and a
+/// switch to Flex (or a grace period starting) begins with a full bucket.
+fn action_slot(ctx: &AuthContext, in_grace: bool) -> Option<(usize, Bucket)> {
+    if let (Some(sustained), Some(burst)) = (ctx.sustained_per_min, ctx.burst_size) {
+        let flex = match ctx.plan {
+            Plan::Free => in_grace,
+            // A trial runs Scale in Flex mode, whatever plan it is capped at.
+            Plan::Trial => true,
+            _ => ctx.mode == Mode::Flex,
+        };
+        return Some(match (flex, ctx.flex_per_min, ctx.flex_burst_size) {
+            (true, Some(rate), Some(capacity)) => (1, Bucket::per_minute(rate, capacity)),
+            _ => (0, Bucket::per_minute(sustained, burst)),
+        });
     }
+    let burst = ctx.burst_per_sec.or(ctx.rate_limit_per_sec)?;
+    let rate = ctx.rate_limit_per_sec.unwrap_or(burst);
+    Some((0, Bucket { per_sec: f64::from(rate.max(1)), capacity: f64::from(burst.max(1)) }))
+}
+
+/// A free account refused by its limits starts its one-time grace period only
+/// once the clock hour has this many actions (`hourly_line` less a sixth: 250
+/// of free's 300), so a developer's quick burst test can't use it up. Reaching
+/// the hourly line itself starts it without a refusal.
+pub fn grace_threshold(hourly_line: i32) -> i64 {
+    i64::from(hourly_line - hourly_line / 6)
 }
 
 // ---------------------------------------------------------------------------
@@ -556,6 +622,14 @@ impl UsageMeter {
     /// actions, which still get the rate-limit headers.
     pub fn peek(&self, ctx: &AuthContext, now: DateTime<Utc>) -> Option<HourlyQuota> {
         self.check(ctx, now, false).ok().flatten()
+    }
+
+    /// The account's actions so far in the current clock hour (in this
+    /// process, plus the database's count at lookup).
+    pub fn hour_used(&self, ctx: &AuthContext, now: DateTime<Utc>) -> i64 {
+        let _ = self.check(ctx, now, false);
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.accounts.get(&ctx.account_id).map_or(0, |usage| usage.hour.used())
     }
 
     fn check(&self, ctx: &AuthContext, now: DateTime<Utc>, count: bool) -> Result<Option<HourlyQuota>, Refusal> {
@@ -818,6 +892,13 @@ pub const HEADER_TRIAL_ENDS: &str = "x-trial-ends";
 /// When the account moves to free unless a working card is given, as Unix
 /// seconds.
 pub const HEADER_PAYMENT_DUE_BY: &str = "x-payment-due-by";
+/// When a scheduled tier change (`X-Upgrade-To`) takes effect, as Unix
+/// seconds: an upgrade at the end of its 72-hour notice, or a downgrade at
+/// the renewal.
+pub const HEADER_PLAN_CHANGE_AT: &str = "x-plan-change-at";
+
+/// How long an upgrade notice runs before the upgrade is applied.
+pub const UPGRADE_NOTICE: TimeDelta = TimeDelta::hours(72);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Prompt {
@@ -826,6 +907,7 @@ pub struct Prompt {
     pub card_url: Option<String>,
     pub trial_ends_at: Option<DateTime<Utc>>,
     pub payment_due_by: Option<DateTime<Utc>>,
+    pub change_at: Option<DateTime<Utc>>,
 }
 
 impl Prompt {
@@ -838,20 +920,43 @@ impl Prompt {
             return None;
         }
         let card_url = || billing.map(|b| b.card_url(&ctx.card_token));
-        let none = |upgrade_to| Self { upgrade_to, grace_ends_at: None, card_url: None, trial_ends_at: None, payment_due_by: None };
+        let none = |upgrade_to| Self {
+            upgrade_to,
+            grace_ends_at: None,
+            card_url: None,
+            trial_ends_at: None,
+            payment_due_by: None,
+            change_at: None,
+        };
         if let Some(due) = ctx.payment_due_by {
             return Some(Self { card_url: card_url(), payment_due_by: Some(due), ..none(ctx.plan) });
         }
         if ctx.plan == Plan::Trial {
-            let after = if ctx.has_card { ctx.plan_after_trial.unwrap_or(Plan::Starter) } else { Plan::Free };
+            let after = if ctx.has_card {
+                ctx.pending_plan.or(ctx.plan_after_trial).unwrap_or(Plan::Basic)
+            } else {
+                Plan::Free
+            };
             return Some(Self { trial_ends_at: ctx.trial_ends_at, ..none(after) });
+        }
+        // A tier change already scheduled: a downgrade at the renewal, or an
+        // upgrade at the end of its notice.
+        if let (Some(plan), Some(at)) = (ctx.pending_plan, ctx.pending_plan_at)
+            && now < at
+        {
+            return Some(Self { change_at: Some(at), ..none(plan) });
+        }
+        if let (Some(notice), false, Some(next)) = (ctx.upgrade_notice_at, ctx.upgrade_declined, ctx.plan.next())
+            && matches!(ctx.plan, Plan::Basic | Plan::Startup)
+        {
+            return Some(Self { change_at: Some(notice + UPGRADE_NOTICE), ..none(next) });
         }
         let grace_ends_at = ctx.grace_ends_at.filter(|ends| now < *ends);
         if grace_ends_at.is_none() && !refused {
             return None;
         }
         let upgrade_to = match ctx.plan {
-            Plan::Free if ctx.trial_started_at.is_some() => Plan::Starter,
+            Plan::Free if ctx.trial_started_at.is_some() => Plan::Basic,
             plan => plan.next()?,
         };
         let card_url = if ctx.plan == Plan::Free { card_url() } else { None };
@@ -875,6 +980,9 @@ impl Prompt {
         }
         if let Some(due) = self.payment_due_by {
             headers.insert(HeaderName::from_static(HEADER_PAYMENT_DUE_BY), HeaderValue::from(due.timestamp()));
+        }
+        if let Some(at) = self.change_at {
+            headers.insert(HeaderName::from_static(HEADER_PLAN_CHANGE_AT), HeaderValue::from(at.timestamp()));
         }
     }
 
@@ -902,8 +1010,11 @@ impl Prompt {
                 ),
             };
         }
-        let speed = plan.speed();
-        match (plan, plan.price_per_month(), speed) {
+        if let Some(at) = self.change_at {
+            let price = plan.price_per_month().map_or(String::new(), |p| format!(" (${p} a month)"));
+            return format!("the account moves to the {plan} plan{price} on {}", at.to_rfc3339());
+        }
+        match (plan, plan.price_per_month(), plan.limits()) {
             (Plan::Trial, _, _) if self.card_url.is_some() => format!(
                 "give a card{at_link} to start the {TRIAL_DAYS}-day free trial of the Scale plan: nothing is charged \
                  for {TRIAL_DAYS} days, then the account moves to the plan its traffic fits ({})",
@@ -917,10 +1028,9 @@ impl Prompt {
                 price_list()
             ),
             (Plan::Paid, _, _) => "contact us about a custom plan for more".to_owned(),
-            (_, Some(price), Some(speed)) => format!(
-                "upgrade to {plan} (${price} a month: {} actions per second, bursts of up to {}) for more",
-                speed.actions_per_sec.unwrap_or_default(),
-                speed.burst_per_sec
+            (_, Some(price), Some(limits)) => format!(
+                "upgrade to {plan} (${price} a month: {} actions a minute, bursts of up to {}) for more",
+                limits.sustained_per_min, limits.burst
             ),
             _ => format!("upgrade to {plan} for more"),
         }
@@ -967,8 +1077,8 @@ fn hourly_limit_error(ctx: &AuthContext, quota: HourlyQuota, now: DateTime<Utc>)
 /// | `Grant` | 1 action | 1 action |
 /// | `Reserve` (starts a charge) | ½ action | 1 action |
 /// | `Finish` (commit, release) | ½ action, may borrow | not counted |
-/// | `Write` (settings, refunds) | 1 action | not counted |
-/// | `Read` (wallet, settings) | 1 read | not counted |
+/// | `Write` (any other request) | 1 action | not counted |
+/// | `Read` (wallet, settings, refunds) | 1 read | not counted |
 /// | `Setup` (import) | not limited | not counted |
 ///
 /// Requests that are not counted hourly are never refused by the hourly or
@@ -991,7 +1101,10 @@ impl Usage {
             (&Method::POST, "/v1/credits/grant") => Self::Grant,
             (&Method::POST, "/v1/credits/reserve") => Self::Reserve,
             (&Method::POST, "/v1/credits/commit" | "/v1/credits/release") => Self::Finish,
-            (&Method::GET, _) => Self::Read,
+            // Limited like a read: settings, so an account refused at its
+            // action limit can still switch to Flex mode, and refunds, which
+            // undo a charge that was counted and are never counted themselves.
+            (&Method::GET, _) | (&Method::PATCH, "/v1/settings") | (&Method::POST, "/v1/credits/refund") => Self::Read,
             _ => Self::Write,
         }
     }
@@ -1018,15 +1131,11 @@ impl Usage {
 enum Throttle {
     /// More reads than the account's reads per second.
     Reads(u64),
-    /// More actions than the burst within one second: wait a moment.
-    Peak(u64),
-    /// The burst budget is spent: the account has run above its normal rate
-    /// for its share of the time. Starts the grace period if it has not run.
-    BurstBudget(u64),
+    /// The account's action bucket is empty: wait for it to refill.
+    Actions(u64),
 }
 
-/// Apply the per-second limits `usage` is subject to (see [`Usage`]). During
-/// the grace period the burst budget does not apply: only the burst does.
+/// Apply the rate limits `usage` is subject to (see [`Usage`]).
 fn per_second(state: &AppState, ctx: &AuthContext, usage: Usage, in_grace: bool) -> Result<(), Throttle> {
     if usage == Usage::Read {
         let Some(reads) = ctx.read_rate_limit_per_sec else { return Ok(()) };
@@ -1039,38 +1148,45 @@ fn per_second(state: &AppState, ctx: &AuthContext, usage: Usage, in_grace: bool)
         return Ok(());
     }
     let (cost, may_borrow) = (usage.half_actions() as f64 / 2.0, usage == Usage::Finish);
-    let mut buckets = action_buckets(ctx.rate_limit_per_sec, ctx.burst_per_sec);
-    if in_grace {
-        buckets.truncate(1);
-    }
-    state.limiter.take_all(&ctx.account_id, &buckets, cost, may_borrow).map_err(|short| match short.bucket {
-        0 => Throttle::Peak(short.retry_after),
-        _ => Throttle::BurstBudget(short.retry_after),
-    })
+    let Some((slot, bucket)) = action_slot(ctx, in_grace) else { return Ok(()) };
+    state
+        .limiter
+        .take_from(&ctx.account_id, slot, &[bucket], cost, may_borrow)
+        .map_err(|short| Throttle::Actions(short.retry_after))
 }
 
-fn throttle_error(ctx: &AuthContext, throttle: Throttle, prompt: Option<&Prompt>) -> ApiError {
+fn throttle_error(ctx: &AuthContext, throttle: Throttle, in_grace: bool, prompt: Option<&Prompt>) -> ApiError {
     let then = prompt.map_or(String::new(), |p| format!("; {}", p.sentence()));
-    let burst = ctx.burst_per_sec.or(ctx.rate_limit_per_sec).unwrap_or_default();
     let (message, retry_after) = match throttle {
         Throttle::Reads(retry_after) => {
             let reads = ctx.read_rate_limit_per_sec.unwrap_or_default();
             (format!("this account is limited to {reads} reads per second"), retry_after)
         }
-        Throttle::Peak(retry_after) => {
-            (format!("this account is limited to {burst} actions in any one second{then}"), retry_after)
-        }
-        Throttle::BurstBudget(retry_after) => {
-            let normal = ctx.rate_limit_per_sec.unwrap_or_default();
-            (
-                format!(
-                    "this account has used its burst time and its one-time grace period: it may run above \
-                     {normal} actions per second (up to {burst}) for {}% of the time, and is back to {normal} \
-                     per second until that budget refills{then}",
-                    (BURST_SHARE * 100.0).round()
+        Throttle::Actions(retry_after) => {
+            let limit = match action_bucket(ctx, in_grace) {
+                Some(bucket) if ctx.sustained_per_min.is_some() => {
+                    let what = match (ctx.plan, in_grace, ctx.mode) {
+                        (Plan::Free, true, _) => " during its grace period",
+                        (Plan::Free, false, _) => "",
+                        // A trial runs in Flex mode whatever plan it is capped at.
+                        (Plan::Trial, _, _) | (_, _, Mode::Flex) => " at its Flex ceiling",
+                        (_, _, Mode::HardCap) => " in Hard Cap mode",
+                    };
+                    format!(
+                        "this account{what} is limited to {} actions (grants and charges) a minute, with bursts of \
+                         up to {}",
+                        (bucket.per_sec * 60.0).round(),
+                        bucket.capacity.round()
+                    )
+                }
+                Some(bucket) => format!(
+                    "this account is limited to {} actions (grants and charges) a second, with bursts of up to {}",
+                    bucket.per_sec.round(),
+                    bucket.capacity.round()
                 ),
-                retry_after,
-            )
+                None => "this account is over its rate limit".to_owned(),
+            };
+            (format!("{limit}{then}"), retry_after)
         }
     };
     ApiError::too_many_requests("rate_limited", message, Some(retry_after))
@@ -1082,11 +1198,11 @@ pub async fn authorize(state: &AppState, headers: &HeaderMap, usage: Usage) -> R
     let token = bearer_token(headers).ok_or_else(|| {
         ApiError::unauthorized(
             "missing_api_key",
-            "send your API key in the header 'Authorization: Bearer tl_live_…'",
+            "send your API key in the header 'Authorization: Bearer sl_live_…'",
         )
     })?;
     let invalid = || ApiError::unauthorized("invalid_api_key", "the API key is invalid or has been revoked");
-    if token.len() != KEY_LEN || !(token.starts_with(KEY_PREFIX) || token.starts_with(TEST_KEY_PREFIX)) {
+    if !accounts::looks_like_key(token) {
         return Err(invalid().into());
     }
     let mut ctx = state.auth.resolve(&state.pool, token).await?.ok_or_else(invalid)?;
@@ -1101,27 +1217,20 @@ pub async fn authorize(state: &AppState, headers: &HeaderMap, usage: Usage) -> R
     }
     let in_grace = |ctx: &AuthContext| ctx.grace_ends_at.is_some_and(|ends| now < ends);
     let mut throttled = per_second(state, &ctx, usage, in_grace(&ctx));
-    if let Err(Throttle::BurstBudget(_)) = throttled
-        && ctx.grace_ends_at.is_none()
+    // A free account refused once its hour is busy enough starts its one-time
+    // grace period instead (see `grace_threshold`): its app keeps working at
+    // the grace rate, and its owner is told.
+    if let (Err(Throttle::Actions(_)), Some(line)) = (&throttled, ctx.hourly_line)
+        && free_grace_unused(&ctx)
+        && state.usage.hour_used(&ctx, now) >= grace_threshold(line)
     {
-        // The first time the burst budget runs out, the grace period starts
-        // instead: for its length the account may run at its burst all the
-        // time, and every response points it to the next plan.
-        let ends = accounts::start_grace(&state.pool, &ctx.account_id).await?;
-        if let Some(ends) = ends {
-            tracing::info!(
-                account = %ctx.account_id,
-                plan = %ctx.plan,
-                grace_ends_at = %ends.to_rfc3339(),
-                "account used its burst budget; grace period running"
-            );
-        }
-        ctx = state.auth.record_grace(&ctx, ends);
+        ctx = start_free_grace(state, &ctx, "refused with a busy hour").await?;
         throttled = per_second(state, &ctx, usage, in_grace(&ctx));
     }
     if let Err(throttle) = throttled {
+        let grace = in_grace(&ctx);
         let prompt = Prompt::for_account(&ctx, now, !matches!(throttle, Throttle::Reads(_)), billing);
-        let error = throttle_error(&ctx, throttle, prompt.as_ref());
+        let error = throttle_error(&ctx, throttle, grace, prompt.as_ref());
         return Err(Rejected { error, hourly: None, prompt: prompt.map(Box::new) });
     }
     if !usage.is_action() {
@@ -1133,7 +1242,8 @@ pub async fn authorize(state: &AppState, headers: &HeaderMap, usage: Usage) -> R
 
     let mut outcome = state.usage.try_count(&ctx, now);
     if outcome == Err(Refusal::StartGrace) {
-        let ends = accounts::start_grace(&state.pool, &ctx.account_id).await?;
+        // A custom account with a grace hourly limit.
+        let ends = accounts::start_grace(&state.pool, &ctx.account_id).await?.map(|grace| grace.ends_at);
         if let Some(ends) = ends
             && now < ends
         {
@@ -1151,6 +1261,14 @@ pub async fn authorize(state: &AppState, headers: &HeaderMap, usage: Usage) -> R
     match outcome {
         Ok(hourly) => {
             state.traffic.record(&ctx.account_id, usage, now);
+            // A free account that reaches its hourly line (300) starts its
+            // grace period without waiting for a refusal.
+            if let Some(line) = ctx.hourly_line
+                && free_grace_unused(&ctx)
+                && state.usage.hour_used(&ctx, now) >= i64::from(line)
+            {
+                ctx = start_free_grace(state, &ctx, "reached its hourly line").await?;
+            }
             let prompt = Prompt::for_account(&ctx, now, false, billing);
             Ok(Admitted { ctx, hourly, prompt })
         }
@@ -1176,6 +1294,26 @@ pub async fn authorize(state: &AppState, headers: &HeaderMap, usage: Usage) -> R
         // second request to start the grace period cannot happen.
         Err(Refusal::StartGrace) => Err(ApiError::internal("grace period did not start").into()),
     }
+}
+
+/// A free (non-test) account whose one-time grace period hasn't started.
+fn free_grace_unused(ctx: &AuthContext) -> bool {
+    ctx.plan == Plan::Free && !ctx.is_test && ctx.grace_ends_at.is_none() && ctx.flex_per_min.is_some()
+}
+
+/// Start a free account's one-time grace period (once, across servers) and
+/// queue the email that tells its owner, in one transaction.
+async fn start_free_grace(state: &AppState, ctx: &AuthContext, why: &str) -> Result<Arc<AuthContext>, Rejected> {
+    let mut tx = state.pool.begin().await?;
+    let grace = accounts::start_grace(&mut *tx, &ctx.account_id).await?;
+    if let Some(grace) = grace
+        && grace.started_now
+    {
+        crate::email::queue_grace_started(&mut tx, &ctx.account_id, grace.ends_at, state.billing.as_deref()).await?;
+        tracing::info!(account = %ctx.account_id, why, grace_ends_at = %grace.ends_at.to_rfc3339(), "free account's grace period started");
+    }
+    tx.commit().await?;
+    Ok(state.auth.record_grace(ctx, grace.map(|g| g.ends_at)))
 }
 
 pub async fn require_api_key(State(state): State<AppState>, mut request: Request, next: Next) -> Response {
@@ -1222,7 +1360,9 @@ mod tests {
         Utc.with_ymd_and_hms(2026, 11, 16, h, m, 0).unwrap()
     }
 
-    /// A free-plan account first seen at `now` with nothing recorded yet.
+    /// An account first seen at `now` with nothing recorded yet, with the
+    /// custom plan's hourly limit (3, grace 5) on the free plan: what the
+    /// usage meter and the prompts are tested with.
     fn free_ctx(now: DateTime<Utc>) -> AuthContext {
         AuthContext {
             account_id: "acct_test".into(),
@@ -1239,6 +1379,16 @@ mod tests {
             rate_limit_per_sec: None,
             burst_per_sec: None,
             read_rate_limit_per_sec: None,
+            sustained_per_min: None,
+            burst_size: None,
+            flex_per_min: None,
+            flex_burst_size: None,
+            hourly_line: None,
+            mode: Mode::Flex,
+            pending_plan: None,
+            pending_plan_at: None,
+            upgrade_notice_at: None,
+            upgrade_declined: false,
             card_token: "0123456789abcdef0123456789abcdef".into(),
             payment_due_by: None,
             is_test: false,
@@ -1423,8 +1573,10 @@ mod tests {
                 api_base: "http://127.0.0.1:9".into(),
                 secret_key: "sk_test_unit".into(),
                 webhook_secret: "whsec_unit".into(),
-                prices: Prices { starter: "price_a".into(), pro: "price_b".into(), scale: "price_c".into() },
+                prices: Prices { basic: "price_a".into(), startup: "price_b".into(), scale: "price_c".into() },
             },
+            operator_email: None,
+            emails: false,
         })
     }
 
@@ -1448,17 +1600,21 @@ mod tests {
         ctx.trial_started_at = Some(now - TimeDelta::days(30));
         assert_eq!(Prompt::for_account(&ctx, now, false, Some(&billing)), None);
         let p = Prompt::for_account(&ctx, now, true, Some(&billing)).unwrap();
-        assert_eq!((p.upgrade_to, p.card_url.as_deref()), (Plan::Starter, Some(card)));
+        assert_eq!((p.upgrade_to, p.card_url.as_deref()), (Plan::Basic, Some(card)));
         assert!(p.sentence().contains("last 7 days of traffic"), "{}", p.sentence());
 
         // On a trial, which always has a card: the plan it heads for and when.
         ctx.plan = Plan::Trial;
         ctx.has_card = true;
         ctx.trial_ends_at = Some(now + TimeDelta::days(3));
-        ctx.plan_after_trial = Some(Plan::Pro);
+        ctx.plan_after_trial = Some(Plan::Startup);
         let p = Prompt::for_account(&ctx, now, false, Some(&billing)).unwrap();
-        assert_eq!((p.upgrade_to, p.trial_ends_at, p.card_url.as_deref()), (Plan::Pro, ctx.trial_ends_at, None));
-        assert!(p.sentence().contains("moves to the pro plan ($97 a month)"), "{}", p.sentence());
+        assert_eq!((p.upgrade_to, p.trial_ends_at, p.card_url.as_deref()), (Plan::Startup, ctx.trial_ends_at, None));
+        assert!(p.sentence().contains("moves to the startup plan ($79 a month)"), "{}", p.sentence());
+        // Once quoted, the quote: later traffic never raises it.
+        ctx.pending_plan = Some(Plan::Basic);
+        assert_eq!(Prompt::for_account(&ctx, now, false, Some(&billing)).unwrap().upgrade_to, Plan::Basic);
+        ctx.pending_plan = None;
 
         // A trial from before trials needed a card: it heads for free.
         ctx.has_card = false;
@@ -1466,11 +1622,35 @@ mod tests {
         assert_eq!((p.upgrade_to, p.trial_ends_at, p.card_url.as_deref()), (Plan::Free, ctx.trial_ends_at, None));
         assert!(p.sentence().ends_with("with no card on file, the account then moves to the free plan"), "{}", p.sentence());
 
+        // An upgrade notice running: the plan and when, on every response.
+        ctx.plan = Plan::Basic;
+        ctx.upgrade_notice_at = Some(now - TimeDelta::hours(2));
+        let p = Prompt::for_account(&ctx, now, false, Some(&billing)).unwrap();
+        let at = now + TimeDelta::hours(70);
+        assert_eq!((p.upgrade_to, p.change_at, p.card_url.as_deref()), (Plan::Startup, Some(at), None));
+        assert!(p.sentence().starts_with("the account moves to the startup plan ($79 a month) on"), "{}", p.sentence());
+        let mut headers = HeaderMap::new();
+        p.write_headers(&mut headers);
+        assert_eq!(headers[HEADER_PLAN_CHANGE_AT], at.timestamp().to_string().as_str());
+        assert_eq!(headers[HEADER_UPGRADE_TO], "startup");
+        // Declined: nothing (Hard Cap from the renewal is on the account page).
+        ctx.upgrade_declined = true;
+        assert_eq!(Prompt::for_account(&ctx, now, false, Some(&billing)), None);
+        ctx.upgrade_notice_at = None;
+        ctx.upgrade_declined = false;
+        // A drop at the renewal: the lower plan and its date.
+        ctx.plan = Plan::Startup;
+        ctx.pending_plan = Some(Plan::Basic);
+        ctx.pending_plan_at = Some(now + TimeDelta::days(9));
+        let p = Prompt::for_account(&ctx, now, false, Some(&billing)).unwrap();
+        assert_eq!((p.upgrade_to, p.change_at), (Plan::Basic, ctx.pending_plan_at));
+        (ctx.pending_plan, ctx.pending_plan_at) = (None, None);
+
         // A payment due: always, with the link and the deadline.
-        ctx.plan = Plan::Pro;
+        ctx.plan = Plan::Startup;
         ctx.payment_due_by = Some(now + TimeDelta::hours(48));
         let p = Prompt::for_account(&ctx, now, false, Some(&billing)).unwrap();
-        assert_eq!((p.upgrade_to, p.payment_due_by, p.card_url.as_deref()), (Plan::Pro, ctx.payment_due_by, Some(card)));
+        assert_eq!((p.upgrade_to, p.payment_due_by, p.card_url.as_deref()), (Plan::Startup, ctx.payment_due_by, Some(card)));
         let mut headers = HeaderMap::new();
         p.write_headers(&mut headers);
         assert_eq!(headers[HEADER_CARD_URL], card);
@@ -1486,35 +1666,92 @@ mod tests {
         assert_eq!(bearer_token(&headers), None);
     }
 
+    /// `ctx` on `plan`'s per-minute limits.
+    fn on_plan(mut ctx: AuthContext, plan: Plan, mode: Mode) -> AuthContext {
+        let l = plan.limits().expect("a standard plan");
+        ctx.plan = plan;
+        ctx.mode = mode;
+        ctx.hourly_request_limit = None;
+        ctx.grace_hourly_request_limit = None;
+        ctx.sustained_per_min = Some(l.sustained_per_min);
+        ctx.burst_size = Some(l.burst);
+        ctx.flex_per_min = Some(l.flex_per_min);
+        ctx.flex_burst_size = Some(l.flex_burst);
+        ctx.hourly_line = Some(l.hourly_line);
+        ctx
+    }
+
     #[test]
-    fn bursts_are_capped_per_second_and_by_the_burst_budget() {
-        // Normal rate 1/s, burst 10/s: at most 10 in a second, and a budget
-        // that refills at 1/s and holds BURST_SECONDS of bursting.
-        let buckets = action_buckets(Some(1), Some(10));
-        assert_eq!(buckets.len(), 2);
-        assert_eq!(buckets[1].capacity, BURST_SECONDS * 9.0);
-        let limiter = RateLimiter::default();
-        let allowed = (0..15).filter(|_| limiter.take_all("acct", &buckets, 1.0, false).is_ok()).count();
-        assert_eq!(allowed, 10, "at most the burst in any one second");
-        assert_eq!(limiter.take_all("acct", &buckets, 1.0, false).unwrap_err().bucket, 0, "the burst refused it");
+    fn buckets_follow_the_plan_and_mode() {
+        let now = at(10, 0);
+        let free = on_plan(free_ctx(now), Plan::Free, Mode::Flex);
+        // Free is Hard Cap whatever its mode: 5 a minute is one every 12 s
+        // (a float: integer 5 / 60 would be 0 and never refill).
+        let (slot, b) = action_slot(&free, false).unwrap();
+        assert_eq!((slot, b.capacity), (0, 20.0));
+        assert!((b.per_sec - 5.0 / 60.0).abs() < 1e-12);
+        // Its grace period runs its Flex bucket, in a slot of its own.
+        let (slot, b) = action_slot(&free, true).unwrap();
+        assert_eq!((slot, b.capacity, b.per_sec), (1, 60.0, 1.0));
 
-        // Once the burst budget is spent, that budget refuses, and finishing
-        // a charge may borrow down to minus its size, and no further.
-        let tight = [Bucket { per_sec: 1_000.0, capacity: 1_000.0 }, Bucket { per_sec: 0.001, capacity: 3.0 }];
+        let basic = |mode| on_plan(free_ctx(now), Plan::Basic, mode);
+        let (slot, b) = action_slot(&basic(Mode::HardCap), false).unwrap();
+        assert_eq!((slot, b.capacity, b.per_sec), (0, 150.0, 1.0));
+        let (slot, b) = action_slot(&basic(Mode::Flex), false).unwrap();
+        assert_eq!((slot, b.capacity, b.per_sec), (1, 750.0, 5.0));
+
+        // A trial is Scale in Flex mode, even capped at a lower plan.
+        let trial = on_plan(free_ctx(now), Plan::Scale, Mode::HardCap);
+        let trial = AuthContext { plan: Plan::Trial, ..trial };
+        let (_, b) = action_slot(&trial, false).unwrap();
+        assert_eq!((b.capacity, b.per_sec), (7_500.0, 60.0));
+
+        // The custom plan: its per-second rate and burst, either for both.
+        let mut custom = free_ctx(now);
+        (custom.rate_limit_per_sec, custom.burst_per_sec) = (Some(10), Some(25));
+        let (_, b) = action_slot(&custom, false).unwrap();
+        assert_eq!((b.per_sec, b.capacity), (10.0, 25.0));
+        custom.rate_limit_per_sec = None;
+        assert_eq!(action_bucket(&custom, false).unwrap().per_sec, 25.0);
+        custom.burst_per_sec = None;
+        assert!(action_bucket(&custom, false).is_none(), "nothing limits it");
+    }
+
+    #[test]
+    fn free_refills_one_action_every_twelve_seconds() {
+        let free = on_plan(free_ctx(at(10, 0)), Plan::Free, Mode::Flex);
+        let (slot, bucket) = action_slot(&free, false).unwrap();
+        let limiter = RateLimiter::default();
+        let allowed = (0..25).filter(|_| limiter.take_from("acct", slot, &[bucket], 1.0, false).is_ok()).count();
+        assert_eq!(allowed, 20, "the burst");
+        let short = limiter.take_from("acct", slot, &[bucket], 1.0, false).unwrap_err();
+        assert!((11..=12).contains(&short.retry_after), "{short:?}");
+        // 12 s later there is one more.
+        limiter.set_tokens("acct", slot, 1.0);
+        assert!(limiter.take_from("acct", slot, &[bucket], 1.0, false).is_ok());
+
+        // The grace bucket starts full, though the Hard Cap one is empty.
+        let (grace_slot, grace) = action_slot(&free, true).unwrap();
+        let allowed = (0..70).filter(|_| limiter.take_from("acct", grace_slot, &[grace], 1.0, false).is_ok()).count();
+        assert_eq!(allowed, 60);
+    }
+
+    #[test]
+    fn finishing_a_charge_may_borrow_down_to_minus_the_burst() {
+        let tight = Bucket { per_sec: 0.001, capacity: 3.0 };
         let limiter = RateLimiter::default();
         for _ in 0..3 {
-            limiter.take_all("acct", &tight, 1.0, false).unwrap();
+            limiter.take_all("acct", &[tight], 1.0, false).unwrap();
         }
-        assert_eq!(limiter.take_all("acct", &tight, 1.0, false).unwrap_err().bucket, 1);
+        assert!(limiter.take_all("acct", &[tight], 1.0, false).is_err());
         for _ in 0..3 {
-            limiter.take_all("acct", &tight, 1.0, true).expect("finishing may borrow");
+            limiter.take_all("acct", &[tight], 1.0, true).expect("finishing may borrow");
         }
-        assert!(limiter.take_all("acct", &tight, 1.0, true).is_err(), "but not past minus the capacity");
+        assert!(limiter.take_all("acct", &[tight], 1.0, true).is_err(), "but not past minus the capacity");
+    }
 
-        // The free plan has a burst but no normal rate; a custom account may
-        // have neither.
-        assert_eq!(action_buckets(None, Some(5)).len(), 1);
-        assert_eq!(action_buckets(Some(2), None)[0].capacity, 2.0);
-        assert!(action_buckets(None, None).is_empty());
+    #[test]
+    fn grace_starts_at_250_of_free_300() {
+        assert_eq!(grace_threshold(300), 250);
     }
 }

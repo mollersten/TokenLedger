@@ -3,6 +3,7 @@ use std::{env, net::SocketAddr, time::Duration};
 use crate::{
     auth,
     billing::{self, BillingConfig},
+    email::{self, EmailConfig},
     idempotency, import, reaper,
     stripe::{self, Prices, StripeConfig},
 };
@@ -23,6 +24,10 @@ pub struct Config {
     pub billing: Option<BillingConfig>,
     /// How often trial ends and overdue payments are handled.
     pub billing_interval: Duration,
+    /// Emails through Resend; `None` (no `RESEND_API_KEY`) logs them instead.
+    pub email: Option<EmailConfig>,
+    /// How often the email outbox is sent.
+    pub email_interval: Duration,
 }
 
 /// Supabase's session pooler allows 15 sessions on the smallest compute; 10
@@ -62,18 +67,39 @@ fn billing_from_env() -> Result<Option<BillingConfig>, String> {
     if !(public_url.starts_with("https://") || public_url.starts_with("http://127.0.0.1") || public_url.starts_with("http://localhost")) {
         return Err("PUBLIC_BASE_URL must start with https:// (or be http://localhost for local runs)".to_owned());
     }
+    let operator_email = env::var("OPERATOR_EMAIL").ok().filter(|e| e.contains('@'));
     Ok(Some(BillingConfig {
+        operator_email,
+        // Set from the email settings once both are read (see `from_env`).
+        emails: false,
         public_url,
         stripe: StripeConfig {
             api_base: env::var("STRIPE_API_BASE").unwrap_or_else(|_| stripe::DEFAULT_API_BASE.to_owned()),
             secret_key,
             webhook_secret: need("STRIPE_WEBHOOK_SECRET")?,
             prices: Prices {
-                starter: price("STRIPE_PRICE_STARTER")?,
-                pro: price("STRIPE_PRICE_PRO")?,
+                basic: price("STRIPE_PRICE_BASIC")?,
+                startup: price("STRIPE_PRICE_STARTUP")?,
                 scale: price("STRIPE_PRICE_SCALE")?,
             },
         },
+    }))
+}
+
+/// Resend settings: all of them, or (without `RESEND_API_KEY`) none.
+pub fn email_from_env() -> Result<Option<EmailConfig>, String> {
+    let Ok(api_key) = env::var("RESEND_API_KEY") else { return Ok(None) };
+    if !api_key.starts_with("re_") {
+        return Err("RESEND_API_KEY must be a Resend API key (re_…)".to_owned());
+    }
+    let from = env::var("EMAIL_FROM").map_err(|_| "EMAIL_FROM must be set when RESEND_API_KEY is".to_owned())?;
+    if !from.contains('@') {
+        return Err("EMAIL_FROM must be an address on a domain verified in Resend, like `StrictLedger <billing@example.com>`".to_owned());
+    }
+    Ok(Some(EmailConfig {
+        api_base: env::var("RESEND_API_BASE").unwrap_or_else(|_| email::DEFAULT_API_BASE.to_owned()),
+        api_key,
+        from,
     }))
 }
 
@@ -89,6 +115,7 @@ impl Config {
             Ok(v) => v.parse().map_err(|e| format!("invalid DATABASE_MAX_CONNECTIONS: {e}"))?,
             Err(_) => DEFAULT_MAX_CONNECTIONS,
         };
+        let email = email_from_env()?;
         Ok(Self {
             database_url,
             bind_addr,
@@ -104,8 +131,10 @@ impl Config {
                     Err(_) => return Err("IDEMPOTENCY_RETENTION_HOURS must be 0 (keep forever) or a number of hours".to_owned()),
                 },
             },
-            billing: billing_from_env()?,
+            billing: billing_from_env()?.map(|billing| BillingConfig { emails: email.is_some(), ..billing }),
             billing_interval: millis("BILLING_INTERVAL_MS", billing::DEFAULT_INTERVAL)?,
+            email,
+            email_interval: millis("EMAIL_INTERVAL_MS", email::DEFAULT_INTERVAL)?,
             import_caps: import::ImportCaps {
                 customers_per_day: positive("IMPORT_CUSTOMERS_PER_DAY", import::DEFAULT_CUSTOMERS_PER_DAY)?,
                 purchases_per_day: positive("IMPORT_PURCHASES_PER_DAY", import::DEFAULT_PURCHASES_PER_DAY)?,

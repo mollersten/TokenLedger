@@ -1,4 +1,6 @@
-use backend::{AppState, auth, billing, config::Config, reaper};
+use std::sync::Arc;
+
+use backend::{AppState, auth, billing, config::Config, email, reaper};
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
 
@@ -44,6 +46,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config.usage_flush_interval,
     );
     let lifecycle = billing::spawn(state.clone(), config.billing_interval);
+    let mailer = match config.email {
+        Some(email_config) => {
+            tracing::info!(from = %email_config.from, "emails through Resend");
+            Some(Arc::new(email::Mailer::new(email_config)))
+        }
+        None => {
+            tracing::info!(
+                "emails off (no RESEND_API_KEY): logged instead of sent, and no account is moved up a plan, \
+                 as its owner couldn't be told"
+            );
+            None
+        }
+    };
+    let sender = email::spawn_sender(pool.clone(), mailer, config.email_interval);
     let pruner = backend::idempotency::spawn_pruner(
         pool.clone(),
         config.idempotency_retention,
@@ -61,6 +77,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     flusher.abort();
     pruner.abort();
     lifecycle.abort();
+    sender.abort();
     if let Err(err) = state.usage.flush(&pool).await {
         tracing::warn!(error = %err, "final usage flush failed");
     }

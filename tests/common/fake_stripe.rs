@@ -1,6 +1,11 @@
 //! A fake Stripe on 127.0.0.1 with the calls `backend::stripe` makes, so the
 //! billing tests run the real HTTP client without reaching Stripe. Every
 //! request is recorded; cards can be set to decline.
+//!
+//! Subscriptions have items and a billing period on them, as in the pinned
+//! API version. An update with `items[0][id]` changes that item's price; one
+//! with only `items[0][price]` adds a second item, as Stripe does (and as the
+//! server must never do).
 
 use std::{
     collections::{HashMap, HashSet},
@@ -21,7 +26,8 @@ use backend::{
 use serde_json::{Value, json};
 
 pub const WEBHOOK_SECRET: &str = "whsec_test_fake";
-pub const PUBLIC_URL: &str = "https://api.tokenledger.test";
+pub const PUBLIC_URL: &str = "https://api.strictledger.test";
+pub const OPERATOR_EMAIL: &str = "ops@strictledger.test";
 /// A card that always works, and one that is always declined.
 pub const GOOD_CARD: &str = "pm_card_visa";
 pub const DECLINED_CARD: &str = "pm_card_chargeDeclined";
@@ -35,12 +41,29 @@ pub struct Recorded {
     pub stripe_version: Option<String>,
 }
 
+/// Days in a fake billing period.
+pub const PERIOD_DAYS: i64 = 30;
+
 #[derive(Debug, Clone)]
 pub struct FakeSubscription {
     pub id: String,
     pub customer: String,
+    /// Its first item's price.
     pub price: String,
     pub status: &'static str,
+    pub item_id: String,
+    /// Prices of items added by an update without an item id.
+    pub extra_items: Vec<String>,
+    pub period_start: i64,
+    pub period_end: i64,
+    /// The `proration_behavior` of each update.
+    pub prorations: Vec<String>,
+}
+
+impl FakeSubscription {
+    pub fn item_count(&self) -> usize {
+        1 + self.extra_items.len()
+    }
 }
 
 #[derive(Default)]
@@ -119,8 +142,15 @@ fn not_found(path: &str) -> Response {
 }
 
 fn subscription_json(sub: &FakeSubscription) -> Value {
-    json!({ "id": sub.id, "customer": sub.customer, "status": sub.status,
-            "items": { "data": [{ "price": { "id": sub.price } }] } })
+    let item = |id: &str, price: &str| {
+        json!({ "id": id, "price": { "id": price },
+                "current_period_start": sub.period_start, "current_period_end": sub.period_end })
+    };
+    let mut items = vec![item(&sub.item_id, &sub.price)];
+    for (i, price) in sub.extra_items.iter().enumerate() {
+        items.push(item(&format!("{}_extra{i}", sub.item_id), price));
+    }
+    json!({ "id": sub.id, "customer": sub.customer, "status": sub.status, "items": { "data": items } })
 }
 
 async fn handle(
@@ -195,14 +225,36 @@ async fn handle(
             if card.is_empty() || s.declined.contains(&card) {
                 return card_error();
             }
+            let now = chrono::Utc::now().timestamp();
             let sub = FakeSubscription {
                 id: format!("sub_fake{n}"),
                 customer,
                 price: form.get("items[0][price]").cloned().unwrap_or_default(),
                 status: "active",
+                item_id: format!("si_fake{n}"),
+                extra_items: Vec::new(),
+                period_start: now,
+                period_end: now + PERIOD_DAYS * 86_400,
+                prorations: Vec::new(),
             };
             s.subscriptions.push(sub.clone());
             subscription_json(&sub)
+        }
+        ("GET", ["v1", "subscriptions", id]) => match s.subscriptions.iter().find(|sub| sub.id == *id) {
+            Some(sub) => subscription_json(sub),
+            None => return not_found(&path),
+        },
+        ("POST", ["v1", "subscriptions", id]) => {
+            let Some(sub) = s.subscriptions.iter_mut().find(|sub| sub.id == *id) else { return not_found(&path) };
+            if let Some(price) = form.get("items[0][price]") {
+                match form.get("items[0][id]") {
+                    Some(item) if *item == sub.item_id => sub.price = price.clone(),
+                    Some(_) => return not_found("/v1/subscription_items"),
+                    None => sub.extra_items.push(price.clone()),
+                }
+            }
+            sub.prorations.push(form.get("proration_behavior").cloned().unwrap_or_else(|| "create_prorations".into()));
+            subscription_json(sub)
         }
         ("DELETE", ["v1", "subscriptions", id]) => match s.subscriptions.iter_mut().find(|sub| sub.id == *id) {
             Some(sub) => {
@@ -243,7 +295,7 @@ impl FakeStripe {
     pub async fn start() -> Self {
         let mut state = FakeState { run: uuid::Uuid::new_v4().simple().to_string()[..12].to_owned(), ..FakeState::default() };
         state.declined.insert(DECLINED_CARD.to_owned());
-        for (price, cents) in [("price_starter", 1_900), ("price_pro", 9_700), ("price_scale", 24_700)] {
+        for (price, cents) in [("price_basic", 1_900), ("price_startup", 7_900), ("price_scale", 34_900)] {
             state.prices.insert(price.to_owned(), (cents, "month"));
         }
         let state = Arc::new(Mutex::new(state));
@@ -264,12 +316,35 @@ impl FakeStripe {
                 secret_key: "sk_test_fake".to_owned(),
                 webhook_secret: WEBHOOK_SECRET.to_owned(),
                 prices: Prices {
-                    starter: "price_starter".to_owned(),
-                    pro: "price_pro".to_owned(),
+                    basic: "price_basic".to_owned(),
+                    startup: "price_startup".to_owned(),
                     scale: "price_scale".to_owned(),
                 },
             },
+            operator_email: Some(OPERATOR_EMAIL.to_owned()),
+            emails: true,
         })
+    }
+
+    pub fn subscription(&self, id: &str) -> FakeSubscription {
+        self.state.lock().unwrap().subscriptions.iter().find(|s| s.id == id).cloned().expect("no such subscription")
+    }
+
+    /// Move a subscription into its next billing period (its start is the
+    /// old end), as a renewal does. Returns the new period.
+    pub fn renew(&self, id: &str) -> (i64, i64) {
+        let mut s = self.state.lock().unwrap();
+        let sub = s.subscriptions.iter_mut().find(|s| s.id == id).expect("no such subscription");
+        sub.period_start = sub.period_end;
+        sub.period_end = sub.period_start + PERIOD_DAYS * 86_400;
+        (sub.period_start, sub.period_end)
+    }
+
+    /// Set a subscription's current period.
+    pub fn set_period(&self, id: &str, start: i64, end: i64) {
+        let mut s = self.state.lock().unwrap();
+        let sub = s.subscriptions.iter_mut().find(|s| s.id == id).expect("no such subscription");
+        (sub.period_start, sub.period_end) = (start, end);
     }
 
     /// The setup `setup_intent` saves `card`.
@@ -310,7 +385,18 @@ impl FakeStripe {
             let s = self.state.lock().unwrap();
             format!("sub_old{}{}", s.run, s.subscriptions.len())
         };
-        let sub = FakeSubscription { id: id.clone(), customer: customer.to_owned(), price: price.to_owned(), status };
+        let now = chrono::Utc::now().timestamp();
+        let sub = FakeSubscription {
+            id: id.clone(),
+            customer: customer.to_owned(),
+            price: price.to_owned(),
+            status,
+            item_id: format!("si_{id}"),
+            extra_items: Vec::new(),
+            period_start: now,
+            period_end: now + PERIOD_DAYS * 86_400,
+            prorations: Vec::new(),
+        };
         self.state.lock().unwrap().subscriptions.push(sub);
         id
     }

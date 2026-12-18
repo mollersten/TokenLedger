@@ -1,7 +1,7 @@
 //! Account and API key provisioning, shared by the admin CLI
 //! (`cargo run --bin admin`), the integration tests and the load generator.
 //!
-//! API keys look like `tl_live_<64 hex chars>`: 244 random bits from the OS
+//! API keys look like `sl_live_<64 hex chars>`: 244 random bits from the OS
 //! CSPRNG. Only their SHA-256 hash is stored, so a leaked database does not
 //! leak usable keys; the plaintext is returned exactly once, at creation.
 
@@ -11,14 +11,28 @@ use sha2::{Digest, Sha256};
 use sqlx::{PgExecutor, PgPool, Postgres, QueryBuilder};
 use uuid::Uuid;
 
-pub const KEY_PREFIX: &str = "tl_live_";
+pub const KEY_PREFIX: &str = "sl_live_";
 /// The prefix of test keys, which belong to the account's test account (see
 /// [`issue_test_key`]). The same length as [`KEY_PREFIX`].
-pub const TEST_KEY_PREFIX: &str = "tl_test_";
-/// `tl_live_` (or `tl_test_`) + two simple UUIDs.
+pub const TEST_KEY_PREFIX: &str = "sl_test_";
+/// Keys issued before the rename to StrictLedger, which keep working: a key
+/// is found by the hash of all of it, so only the format check needs them.
+pub const OLD_KEY_PREFIXES: [&str; 2] = ["tl_live_", "tl_test_"];
+/// `sl_live_` (or `sl_test_`) + two simple UUIDs.
 pub const KEY_LEN: usize = KEY_PREFIX.len() + 64;
-// Key checks and the stored key prefix assume both prefixes are as long.
-const _: () = assert!(KEY_PREFIX.len() == TEST_KEY_PREFIX.len());
+// Key checks and the stored key prefix assume every prefix is as long.
+const _: () = assert!(
+    KEY_PREFIX.len() == TEST_KEY_PREFIX.len()
+        && KEY_PREFIX.len() == OLD_KEY_PREFIXES[0].len()
+        && KEY_PREFIX.len() == OLD_KEY_PREFIXES[1].len()
+);
+
+/// Whether `token` has the shape of an API key (new or from before the
+/// rename); whether it is one is up to the database.
+pub fn looks_like_key(token: &str) -> bool {
+    token.len() == KEY_LEN
+        && [KEY_PREFIX, TEST_KEY_PREFIX].iter().chain(OLD_KEY_PREFIXES.iter()).any(|prefix| token.starts_with(prefix))
+}
 
 /// A test account's fixed limits: enough to develop and run CI against, small
 /// enough that a runaway loop can't fill the database. No grace period: the
@@ -31,57 +45,61 @@ pub const TEST_MAX_TENANTS: i32 = 1_000;
 /// A trial runs on the largest plan's limits (Scale) for this long.
 pub const TRIAL_DAYS: i64 = 7;
 
-/// The plans an account is moved to automatically when its trial ends (see
-/// [`crate::traffic::fitting_plan`]), smallest first.
-pub const BILLED_PLANS: [Plan; 3] = [Plan::Starter, Plan::Pro, Plan::Scale];
+/// The plans an account can be billed for, smallest first.
+pub const BILLED_PLANS: [Plan; 3] = [Plan::Basic, Plan::Startup, Plan::Scale];
 
-pub const FREE_HOURLY_REQUESTS: i32 = 120;
-pub const FREE_GRACE_HOURLY_REQUESTS: i32 = 600;
-
-/// Per-second limits of one plan. Actions are writes, counted as in
-/// [`crate::auth::Usage`]: a grant is one action, and a charge is one action.
+/// A plan's limits. Requests here are actions (writes), counted as in
+/// [`crate::auth::Usage`]: a grant is one, and a charge (hold, then commit or
+/// release) is one. Reads have a per-second allowance of their own.
+///
+/// Each limit is a token bucket: it refills at a rate per minute and holds a
+/// burst of requests. Hard Cap mode runs the sustained bucket; Flex mode (the
+/// default) runs the larger Flex one, and next month's tier follows the
+/// traffic against `hourly_line`. Free is always Hard Cap, except during its
+/// one-time grace period, which runs its Flex bucket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Speed {
-    /// The normal rate: actions per second, sustained. `None` on the free
-    /// plan, whose hourly limit sets its pace.
-    pub actions_per_sec: Option<i32>,
-    /// The most actions in any one second. Running above the normal rate is
-    /// allowed at most [`crate::auth::BURST_SHARE`] of the time.
-    pub burst_per_sec: i32,
+pub struct Limits {
+    pub sustained_per_min: i32,
+    pub burst: i32,
+    pub flex_per_min: i32,
+    pub flex_burst: i32,
+    /// Actions in one clock hour that count as staying within the tier
+    /// (sustained rate x 60).
+    pub hourly_line: i32,
     pub reads_per_sec: i32,
 }
 
-
-/// How long the grace period lasts once an account first goes over its
-/// hourly limit.
+/// How long the grace period lasts once a free account first outgrows its
+/// plan.
 pub const GRACE_PERIOD_HOURS: i32 = 24;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Plan {
-    /// No end date; 120 actions/hour (600 during the one-time grace
-    /// period), bursts of up to 5 actions a second, 10 reads/second.
+    /// $0: 5 actions a minute, a burst of 20; 60 a minute during the one-time
+    /// 24-hour grace period. No card needed, no end date.
     Free,
-    /// $19: 2 actions/second, bursts of up to 20, 50 reads/second.
-    Starter,
-    /// $97: 25 actions/second, bursts of up to 250, 250 reads/second.
-    Pro,
-    /// $247: 300 actions/second, bursts of up to 1 000, 1 000 reads/second.
+    /// $19 a month: 60 a minute, burst 150; Flex up to 300 a minute.
+    Basic,
+    /// $79 a month: 300 a minute, burst 750; Flex up to 1,800 a minute.
+    Startup,
+    /// $349 a month: 1,800 a minute, burst 4,000; Flex up to 3,600 a minute.
     Scale,
-    /// [`TRIAL_DAYS`] on Scale's limits.
+    /// [`TRIAL_DAYS`] on Scale's limits, in Flex mode.
     Trial,
-    /// Custom: no limits unless set by hand.
+    /// Custom (Enterprise): no limits unless set by hand, in the per-second,
+    /// hourly and monthly columns. Test accounts are on it too.
     Paid,
 }
 
 impl Plan {
-    pub const ALL: [Plan; 6] = [Plan::Free, Plan::Starter, Plan::Pro, Plan::Scale, Plan::Trial, Plan::Paid];
+    pub const ALL: [Plan; 6] = [Plan::Free, Plan::Basic, Plan::Startup, Plan::Scale, Plan::Trial, Plan::Paid];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Free => "free",
-            Self::Starter => "starter",
-            Self::Pro => "pro",
+            Self::Basic => "basic",
+            Self::Startup => "startup",
             Self::Scale => "scale",
             Self::Trial => "trial",
             Self::Paid => "paid",
@@ -89,16 +107,26 @@ impl Plan {
     }
 
     /// Where an account on this plan is pointed when it outgrows it: the
-    /// trial from free, the next plan up from a paid one, the custom plan
+    /// trial from free, the next tier up from a paid one, the custom plan
     /// from Scale. `None` from a trial (which runs on Scale's limits) or the
     /// custom plan.
     pub fn next(self) -> Option<Plan> {
         match self {
             Self::Free => Some(Self::Trial),
-            Self::Starter => Some(Self::Pro),
-            Self::Pro => Some(Self::Scale),
+            Self::Basic => Some(Self::Startup),
+            Self::Startup => Some(Self::Scale),
             Self::Scale => Some(Self::Paid),
             Self::Trial | Self::Paid => None,
+        }
+    }
+
+    /// The tier below a paid one, for downgrade prompts. Basic is the floor:
+    /// a paying account is never moved down to free.
+    pub fn previous(self) -> Option<Plan> {
+        match self {
+            Self::Startup => Some(Self::Basic),
+            Self::Scale => Some(Self::Startup),
+            Self::Free | Self::Basic | Self::Trial | Self::Paid => None,
         }
     }
 
@@ -106,32 +134,40 @@ impl Plan {
     /// price (free, trial, custom).
     pub fn price_per_month(self) -> Option<u32> {
         match self {
-            Self::Starter => Some(19),
-            Self::Pro => Some(97),
-            Self::Scale => Some(247),
+            Self::Basic => Some(19),
+            Self::Startup => Some(79),
+            Self::Scale => Some(349),
             Self::Free | Self::Trial | Self::Paid => None,
         }
     }
 
-    /// The plan's per-second limits; `None`: none (custom).
-    pub fn speed(self) -> Option<Speed> {
-        let speed = |actions_per_sec, burst_per_sec, reads_per_sec| Speed { actions_per_sec, burst_per_sec, reads_per_sec };
+    /// The plan's limits; `None` for the custom plan, whose limits are set
+    /// by hand.
+    pub fn limits(self) -> Option<Limits> {
+        let limits = |sustained_per_min, burst, flex_per_min, flex_burst, reads_per_sec| Limits {
+            sustained_per_min,
+            burst,
+            flex_per_min,
+            flex_burst,
+            hourly_line: sustained_per_min * 60,
+            reads_per_sec,
+        };
         match self {
-            Self::Free => Some(speed(None, 5, 10)),
-            Self::Starter => Some(speed(Some(2), 20, 50)),
-            Self::Pro => Some(speed(Some(25), 250, 250)),
-            Self::Scale | Self::Trial => Some(speed(Some(300), 1_000, 1_000)),
+            Self::Free => Some(limits(5, 20, 60, 60, 10)),
+            Self::Basic => Some(limits(60, 150, 300, 750, 50)),
+            Self::Startup => Some(limits(300, 750, 1_800, 4_000, 250)),
+            Self::Scale | Self::Trial => Some(limits(1_800, 4_000, 3_600, 7_500, 1_000)),
             Self::Paid => None,
         }
     }
 
-    /// The plan's name in a sentence: "Starter", "Pro", "Scale", "Free",
+    /// The plan's name in a sentence: "Basic", "Startup", "Scale", "Free",
     /// "Trial", "Custom".
     pub fn title(self) -> &'static str {
         match self {
             Self::Free => "Free",
-            Self::Starter => "Starter",
-            Self::Pro => "Pro",
+            Self::Basic => "Basic",
+            Self::Startup => "Startup",
             Self::Scale => "Scale",
             Self::Trial => "Trial",
             Self::Paid => "Custom",
@@ -141,8 +177,8 @@ impl Plan {
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "free" => Some(Self::Free),
-            "starter" => Some(Self::Starter),
-            "pro" => Some(Self::Pro),
+            "basic" => Some(Self::Basic),
+            "startup" => Some(Self::Startup),
             "scale" => Some(Self::Scale),
             "trial" => Some(Self::Trial),
             "paid" => Some(Self::Paid),
@@ -151,27 +187,90 @@ impl Plan {
     }
 
     /// The limits an account gets when it moves to this plan. Every field is
-    /// set, so applying it replaces all of the account's limits.
+    /// set, so applying it replaces all of the account's limits: a standard
+    /// plan's per-minute numbers and read allowance, with the custom plan's
+    /// per-second, hourly and monthly limits cleared; the custom plan with
+    /// nothing limited.
     pub fn default_limits(self) -> LimitChange {
-        let (hourly, grace_hourly) = match self {
-            Self::Free => (Some(FREE_HOURLY_REQUESTS), Some(FREE_GRACE_HOURLY_REQUESTS)),
-            Self::Starter | Self::Pro | Self::Scale | Self::Trial | Self::Paid => (None, None),
-        };
-        let speed = self.speed();
+        let limits = self.limits();
         LimitChange {
             monthly_request_limit: Some(None),
-            hourly_request_limit: Some(hourly),
-            grace_hourly_request_limit: Some(grace_hourly),
+            hourly_request_limit: Some(None),
+            grace_hourly_request_limit: Some(None),
             max_tenants: Some(None),
-            rate_limit_per_sec: Some(speed.and_then(|s| s.actions_per_sec)),
-            burst_per_sec: Some(speed.map(|s| s.burst_per_sec)),
-            read_rate_limit_per_sec: Some(speed.map(|s| s.reads_per_sec)),
+            rate_limit_per_sec: Some(None),
+            burst_per_sec: Some(None),
+            read_rate_limit_per_sec: Some(limits.map(|l| l.reads_per_sec)),
+            sustained_per_min: Some(limits.map(|l| l.sustained_per_min)),
+            burst_size: Some(limits.map(|l| l.burst)),
+            flex_per_min: Some(limits.map(|l| l.flex_per_min)),
+            flex_burst_size: Some(limits.map(|l| l.flex_burst)),
+            hourly_line: Some(limits.map(|l| l.hourly_line)),
         }
     }
 }
 
-/// The billed plans and their prices, for messages: "Starter $19, Pro $97 or
-/// Scale $247 a month".
+/// How an account is held to its plan: Flex (the default) absorbs spikes up
+/// to the plan's Flex ceiling, and the next month's tier follows the traffic;
+/// Hard Cap holds it to the sustained rate and burst, refusing the rest with
+/// 429 and `Retry-After`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    Flex,
+    HardCap,
+}
+
+impl Mode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Flex => "flex",
+            Self::HardCap => "hard_cap",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "flex" => Some(Self::Flex),
+            "hard_cap" => Some(Self::HardCap),
+            _ => None,
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Flex => "Flex",
+            Self::HardCap => "Hard Cap",
+        }
+    }
+}
+
+impl std::fmt::Display for Mode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.pad(self.as_str())
+    }
+}
+
+// Stored as TEXT (`accounts.mode`).
+impl sqlx::Type<Postgres> for Mode {
+    fn type_info() -> sqlx::postgres::PgTypeInfo {
+        <&str as sqlx::Type<Postgres>>::type_info()
+    }
+
+    fn compatible(ty: &sqlx::postgres::PgTypeInfo) -> bool {
+        <&str as sqlx::Type<Postgres>>::compatible(ty)
+    }
+}
+
+impl<'r> sqlx::Decode<'r, Postgres> for Mode {
+    fn decode(value: sqlx::postgres::PgValueRef<'r>) -> Result<Self, sqlx::error::BoxDynError> {
+        let text = <&str as sqlx::Decode<Postgres>>::decode(value)?;
+        Mode::parse(text).ok_or_else(|| format!("unknown mode {text:?}").into())
+    }
+}
+
+/// The billed plans and their prices, for messages: "Basic $19, Startup $79
+/// or Scale $349 a month".
 pub fn price_list() -> String {
     let priced: Vec<String> = BILLED_PLANS
         .iter()
@@ -226,6 +325,15 @@ pub struct NewAccount {
     pub burst_per_sec: Option<i32>,
     /// Reads per second, a budget of their own.
     pub read_rate_limit_per_sec: Option<i32>,
+    /// A standard plan's per-minute limits (see [`Limits`]); `None` on the
+    /// custom plan.
+    pub sustained_per_min: Option<i32>,
+    pub burst_size: Option<i32>,
+    pub flex_per_min: Option<i32>,
+    pub flex_burst_size: Option<i32>,
+    pub hourly_line: Option<i32>,
+    /// Who to email about the account.
+    pub owner_email: Option<String>,
 }
 
 impl NewAccount {
@@ -246,11 +354,17 @@ impl NewAccount {
             rate_limit_per_sec: limits.rate_limit_per_sec.flatten(),
             burst_per_sec: limits.burst_per_sec.flatten(),
             read_rate_limit_per_sec: limits.read_rate_limit_per_sec.flatten(),
+            sustained_per_min: limits.sustained_per_min.flatten(),
+            burst_size: limits.burst_size.flatten(),
+            flex_per_min: limits.flex_per_min.flatten(),
+            flex_burst_size: limits.flex_burst_size.flatten(),
+            hourly_line: limits.hourly_line.flatten(),
+            owner_email: None,
         }
     }
 
-    /// The free plan: 120 actions/hour, 600 during the grace period, bursts of
-    /// up to 5 actions/s, 10 reads/s.
+    /// The free plan: 5 actions a minute with a burst of 20, 60 a minute
+    /// during its grace period, 10 reads a second.
     pub fn free(name: impl Into<String>) -> Self {
         Self::on_plan(name, Plan::Free)
     }
@@ -281,6 +395,23 @@ pub struct Account {
     pub burst_per_sec: Option<i32>,
     /// Reads per second.
     pub read_rate_limit_per_sec: Option<i32>,
+    /// A standard plan's per-minute limits (see [`Limits`]).
+    pub sustained_per_min: Option<i32>,
+    pub burst_size: Option<i32>,
+    pub flex_per_min: Option<i32>,
+    pub flex_burst_size: Option<i32>,
+    pub hourly_line: Option<i32>,
+    pub mode: Mode,
+    pub owner_email: Option<String>,
+    /// The billing cycle (see [`crate::billing`]): a plan change waiting for
+    /// its date, this period's upgrade notice, a declined upgrade's Hard Cap
+    /// start, and muted offers to drop a plan.
+    pub pending_plan: Option<Plan>,
+    pub pending_plan_at: Option<DateTime<Utc>>,
+    pub upgrade_notice_at: Option<DateTime<Utc>>,
+    pub upgrade_declined: bool,
+    pub hard_cap_from: Option<DateTime<Utc>>,
+    pub downgrade_muted_until: Option<DateTime<Utc>>,
     /// The account's part of its card link, `/billing/card/<card_token>`.
     pub card_token: String,
     /// Set on a test account: the real account it belongs to.
@@ -290,7 +421,10 @@ pub struct Account {
 
 const ACCOUNT_COLUMNS: &str = "id, name, plan, status, trial_started_at, trial_ends_at, monthly_request_limit, \
      hourly_request_limit, grace_hourly_request_limit, grace_ends_at, \
-     max_tenants, rate_limit_per_sec, burst_per_sec, read_rate_limit_per_sec, card_token, live_account_id, created_at";
+     max_tenants, rate_limit_per_sec, burst_per_sec, read_rate_limit_per_sec, \
+     sustained_per_min, burst_size, flex_per_min, flex_burst_size, hourly_line, mode, owner_email, \
+     pending_plan, pending_plan_at, upgrade_notice_at, upgrade_declined, hard_cap_from, downgrade_muted_until, \
+     card_token, live_account_id, created_at";
 
 #[derive(Debug, Clone, sqlx::FromRow, Serialize)]
 pub struct AccountSummary {
@@ -331,6 +465,11 @@ pub struct LimitChange {
     pub rate_limit_per_sec: Option<Option<i32>>,
     pub burst_per_sec: Option<Option<i32>>,
     pub read_rate_limit_per_sec: Option<Option<i32>>,
+    pub sustained_per_min: Option<Option<i32>>,
+    pub burst_size: Option<Option<i32>>,
+    pub flex_per_min: Option<Option<i32>>,
+    pub flex_burst_size: Option<Option<i32>>,
+    pub hourly_line: Option<Option<i32>>,
 }
 
 pub fn generate_secret() -> String {
@@ -354,8 +493,10 @@ pub async fn create_account(pool: &PgPool, new: &NewAccount) -> Result<Account, 
         "INSERT INTO accounts \
            (id, name, plan, trial_ends_at, monthly_request_limit, hourly_request_limit, \
             grace_hourly_request_limit, max_tenants, rate_limit_per_sec, burst_per_sec, read_rate_limit_per_sec, \
+            sustained_per_min, burst_size, flex_per_min, flex_burst_size, hourly_line, owner_email, \
             trial_started_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, CASE WHEN $3 = 'trial' THEN NOW() END) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, \
+                 CASE WHEN $3 = 'trial' THEN NOW() END) \
          RETURNING {ACCOUNT_COLUMNS}"
     ))
     .bind(random_id("acct"))
@@ -369,6 +510,12 @@ pub async fn create_account(pool: &PgPool, new: &NewAccount) -> Result<Account, 
     .bind(new.rate_limit_per_sec)
     .bind(new.burst_per_sec)
     .bind(new.read_rate_limit_per_sec)
+    .bind(new.sustained_per_min)
+    .bind(new.burst_size)
+    .bind(new.flex_per_min)
+    .bind(new.flex_burst_size)
+    .bind(new.hourly_line)
+    .bind(&new.owner_email)
     .fetch_one(pool)
     .await
 }
@@ -425,7 +572,7 @@ pub async fn test_account(pool: &PgPool, live_account_id: &str) -> Result<Option
         .await
 }
 
-/// Issue a test key (`tl_test_…`) for a real account. It belongs to the
+/// Issue a test key (`sl_test_…`) for a real account. It belongs to the
 /// account's test account (created if needed), so calls with it see only
 /// test customers. `None` when the account doesn't exist or is a test account.
 pub async fn issue_test_key(
@@ -525,23 +672,65 @@ pub async fn start_trial<'e>(
     Ok(qb.build().execute(executor).await?.rows_affected() == 1)
 }
 
-/// Called on the first request over the hourly limit: starts the grace
+/// Whether [`start_grace`] started the grace period now, and when it ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Grace {
+    pub ends_at: DateTime<Utc>,
+    /// This call started it (another server or an earlier request didn't).
+    pub started_now: bool,
+}
+
+/// Called when an account first outgrows its plan: starts the one-time grace
 /// period unless it has already started (on this or another server), and
-/// returns when it ends. `None` if the account has no grace limit.
-pub async fn start_grace(pool: &PgPool, account_id: &str) -> Result<Option<DateTime<Utc>>, sqlx::Error> {
+/// returns when it ends. `None` if the account has no grace period: a free
+/// account has one, and so does a custom account with a grace hourly limit;
+/// a test account never does.
+pub async fn start_grace<'e>(executor: impl PgExecutor<'e>, account_id: &str) -> Result<Option<Grace>, sqlx::Error> {
     // The UPDATE sees the latest committed row even when another server
     // started the grace period a moment ago, so both get the same end time.
-    sqlx::query_scalar(
+    // NOW() is the statement's start time, so the end it sets is exactly
+    // NOW() + 24 h only when this statement set it.
+    let row: Option<(DateTime<Utc>, bool)> = sqlx::query_as(
         "UPDATE accounts \
          SET grace_ends_at = COALESCE(grace_ends_at, NOW() + make_interval(hours => $2)), \
              updated_at = CASE WHEN grace_ends_at IS NULL THEN NOW() ELSE updated_at END \
-         WHERE id = $1 AND (grace_hourly_request_limit IS NOT NULL OR burst_per_sec > rate_limit_per_sec) \
-         RETURNING grace_ends_at",
+         WHERE id = $1 AND live_account_id IS NULL \
+           AND (grace_hourly_request_limit IS NOT NULL OR (plan = 'free' AND flex_per_min IS NOT NULL)) \
+         RETURNING grace_ends_at, grace_ends_at = NOW() + make_interval(hours => $2)",
     )
     .bind(account_id)
     .bind(GRACE_PERIOD_HOURS)
-    .fetch_optional(pool)
-    .await
+    .fetch_optional(executor)
+    .await?;
+    Ok(row.map(|(ends_at, started_now)| Grace { ends_at, started_now }))
+}
+
+/// Switch an account between Flex and Hard Cap. Returns false if there is no
+/// such account. Running servers apply it within their auth cache TTL.
+pub async fn set_mode<'e>(executor: impl PgExecutor<'e>, account_id: &str, mode: Mode) -> Result<bool, sqlx::Error> {
+    // A test account has fixed limits and no mode. Hard Cap mode means the
+    // plan never changes on its own, so it declines a running upgrade notice.
+    let result = sqlx::query(
+        "UPDATE accounts SET mode = $2, hard_cap_from = NULL, updated_at = NOW(), \
+                upgrade_declined = CASE WHEN $2 = 'hard_cap' AND upgrade_notice_at IS NOT NULL THEN TRUE \
+                                        ELSE upgrade_declined END \
+         WHERE id = $1 AND live_account_id IS NULL",
+    )
+        .bind(account_id)
+        .bind(mode.as_str())
+        .execute(executor)
+        .await?;
+    Ok(result.rows_affected() == 1)
+}
+
+/// Set who to email about an account.
+pub async fn set_owner_email(pool: &PgPool, account_id: &str, email: Option<&str>) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query("UPDATE accounts SET owner_email = $2, updated_at = NOW() WHERE id = $1")
+        .bind(account_id)
+        .bind(email)
+        .execute(pool)
+        .await?;
+    Ok(result.rows_affected() == 1)
 }
 
 /// Give an account `hours` more grace: from the current end if it is still
@@ -645,6 +834,21 @@ fn push_limits(qb: &mut QueryBuilder<'_, Postgres>, change: &LimitChange) {
     if let Some(v) = change.read_rate_limit_per_sec {
         qb.push(", read_rate_limit_per_sec = ").push_bind(v);
     }
+    if let Some(v) = change.sustained_per_min {
+        qb.push(", sustained_per_min = ").push_bind(v);
+    }
+    if let Some(v) = change.burst_size {
+        qb.push(", burst_size = ").push_bind(v);
+    }
+    if let Some(v) = change.flex_per_min {
+        qb.push(", flex_per_min = ").push_bind(v);
+    }
+    if let Some(v) = change.flex_burst_size {
+        qb.push(", flex_burst_size = ").push_bind(v);
+    }
+    if let Some(v) = change.hourly_line {
+        qb.push(", hourly_line = ").push_bind(v);
+    }
 }
 
 pub async fn set_limits(pool: &PgPool, account_id: &str, change: &LimitChange) -> Result<bool, sqlx::Error> {
@@ -658,8 +862,10 @@ pub async fn list_accounts(pool: &PgPool) -> Result<Vec<AccountSummary>, sqlx::E
     sqlx::query_as::<_, AccountSummary>(
         "SELECT a.id, a.name, a.plan, a.status, a.trial_started_at, a.trial_ends_at, a.monthly_request_limit, \
                 a.hourly_request_limit, a.grace_hourly_request_limit, a.grace_ends_at, \
-                a.max_tenants, a.rate_limit_per_sec, a.burst_per_sec, a.read_rate_limit_per_sec, a.card_token, \
-                a.live_account_id, a.created_at, \
+                a.max_tenants, a.rate_limit_per_sec, a.burst_per_sec, a.read_rate_limit_per_sec, \
+                a.sustained_per_min, a.burst_size, a.flex_per_min, a.flex_burst_size, a.hourly_line, a.mode, \
+                a.owner_email, a.pending_plan, a.pending_plan_at, a.upgrade_notice_at, a.upgrade_declined, \
+                a.hard_cap_from, a.downgrade_muted_until, a.card_token, a.live_account_id, a.created_at, \
                 (SELECT COUNT(*) FROM api_keys k WHERE k.account_id = a.id AND k.revoked_at IS NULL) AS active_keys, \
                 (SELECT COUNT(*) FROM wallets w WHERE w.account_id = a.id) AS tenants, \
                 COALESCE((SELECT u.request_count FROM account_usage u \

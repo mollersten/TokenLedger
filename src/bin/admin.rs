@@ -1,4 +1,4 @@
-//! Account and API key administration for TokenLedger.
+//! Account and API key administration for StrictLedger.
 //!
 //! Uses DATABASE_URL (from the environment or backend/.env, where it points at
 //! the real database on Supabase). Prints the database it uses to stderr when
@@ -9,7 +9,7 @@
 //!
 //! With no arguments it opens an interactive shell: it connects once, then
 //! runs one command per line until `exit` or Ctrl-D, with line editing and
-//! history (kept in ~/.tokenledger_admin_history):
+//! history (kept in ~/.strictledger_admin_history):
 //!
 //!   cargo run -q --bin admin
 //!   admin@supabase> list
@@ -25,8 +25,8 @@
 use std::{collections::HashMap, io::IsTerminal, path::PathBuf, process::ExitCode};
 
 use backend::{
-    accounts::{self, Account, IssuedKey, LimitChange, NewAccount, Plan},
-    billing, traffic,
+    accounts::{self, Account, IssuedKey, LimitChange, Mode, NewAccount, Plan},
+    billing, config, email, traffic,
 };
 use chrono::{DateTime, Duration, Utc};
 use rustyline::{DefaultEditor, error::ReadlineError};
@@ -34,36 +34,48 @@ use sqlx::PgPool;
 
 const HELP: &str = "\
 Commands:
-  create-account --name NAME [--plan free|starter|pro|scale|paid]
+  create-account --name NAME [--plan free|basic|startup|scale|paid] [--email ADDRESS]
                  [--monthly-actions N|unlimited] [--hourly-actions N|unlimited]
                  [--grace-hourly-actions N|unlimited] [--max-tenants N|unlimited]
                  [--rate-limit N|unlimited] [--burst N|unlimited]
                  [--read-rate-limit N|unlimited] [--key-label LABEL] [--no-key]
-      An action is a grant or a charge; finishing a charge, reads and
-      settings don't count toward the hourly and monthly limits.
-      --rate-limit is the normal rate of actions (writes) per second, and
-      --burst the most in any one second: above the normal rate is allowed
-      1% of the time. A charge is one action, split between its reserve and
-      its commit. --read-rate-limit is reads per second, a separate budget.
-      Plans (actions/s normal, burst, reads/s):
-        free     (the default) 120 actions/hour (600/hour for 24 h after the
-                 first time it goes over), burst 5, reads 10; no end date and
-                 no card needed
-        starter  $19:  2, burst 20, reads 50
-        pro      $97:  25, burst 250, reads 250
-        scale    $247: 300, burst 1000, reads 1000
-        trial    7 days on scale's limits. Always with a card: it starts
+      An action is a grant or a charge (a charge is one action, split
+      between its reserve and its commit); reads and settings don't count.
+      --email is who gets the account's emails until a card is given (then
+      the email from Stripe Checkout). With --email, the first API key and
+      test (sandbox) key are emailed there instead of printed, so the
+      customer can only start with an address that works: it needs
+      RESEND_API_KEY and EMAIL_FROM (backend/.env), and if Resend refuses
+      the email both keys are revoked (fix it with set-email, then
+      email-keys).
+      Plans: actions a minute and burst (Hard Cap mode); in Flex mode (the
+      default) the Flex rate and burst; the hourly line that decides upgrades
+      and the trial's plan; reads a second:
+        free     (the default) 5/min, burst 20; line 300/hour; reads 10.
+                 Always Hard Cap, except a one-time 24 h grace at 60/min
+                 (burst 60) once its hour reaches 250 actions. No card.
+        basic    $19:  60/min, burst 150; Flex 300/min, 750; line 3,600; reads 50
+        startup  $79:  300/min, burst 750; Flex 1,800/min, 4,000; line 18,000; reads 250
+        scale    $349: 1,800/min, burst 4,000; Flex 3,600/min, 7,500; line 108,000; reads 1000
+        trial    7 days at scale's Flex limits. Always with a card: it starts
                  when the owner saves one at the account's card link (see
                  billing), so an account can't be created on it
-        paid     custom: unlimited unless set
-      Issues a first API key and a first test key unless --no-key.
+        paid     custom (Enterprise): per-second limits below, unlimited unless set
+      --rate-limit, --burst and --read-rate-limit (per second) and the hourly
+      and monthly limits apply to the custom plan only.
+      Issues a first API key and a first test key unless --no-key (printed,
+      or emailed with --email).
       (--monthly-requests, --hourly-requests and --grace-hourly-requests
       still work as the old names of the *-actions flags.)
   create-key    --account ID [--label LABEL] [--test]
-      With --test, a test key (tl_test_...): it belongs to the account's test
+      With --test, a test key (sl_test_...): it belongs to the account's test
       account (created on first use), whose customers and balances are
       separate, never billed, with fixed limits (1000 actions/hour,
       10 actions/s, 20 reads/s, 1000 customers).
+  email-keys    --account ID [--label LABEL]
+      Issues a new API key and test key and emails both to the account's
+      address (the Checkout email, else its --email), without printing
+      them. Revokes both if Resend refuses the email.
   revoke-key    --key KEY_ID
   accounts
       Every account's id and name.
@@ -74,13 +86,20 @@ Commands:
   activate      --account ID
   extend-trial  --account ID --days N
   end-trial     --account ID
-      Ends the trial now: within a minute the server moves the account to
-      the plan its trial's traffic fits and bills it.
+      Ends the trial now: within a minute the server bills the account at
+      its quoted plan (or, with no quote yet, the plan its traffic fits).
   billing       --account ID
-      The account's card link, card, Stripe subscription and any payment
-      due; on a trial, the plan its traffic so far fits. The link uses
-      PUBLIC_BASE_URL (default https://tokenledger-api.fly.dev).
-  set-plan      --account ID --plan free|starter|pro|scale|trial|paid [--keep-limits] [--force]
+      The account's card link and account page, card, Stripe subscription,
+      billing period, scheduled changes and any payment due; on a trial, the
+      plan its traffic so far fits. The links use PUBLIC_BASE_URL (default
+      https://strictledger-api.fly.dev).
+  set-mode      --account ID --mode flex|hard_cap
+      Flex absorbs spikes up to the plan's Flex rate (and 10 hours above its
+      line in a billing period move it up a plan, after a 72-hour notice);
+      Hard Cap refuses above the plan's rate with a 429.
+  set-email     --account ID --email ADDRESS|none
+      Who gets the account's emails until a card is given.
+  set-plan      --account ID --plan free|basic|startup|scale|trial|paid [--keep-limits] [--force]
       Applies the plan's limits (an upgrade to paid lifts them all) unless
       --keep-limits. Doesn't touch Stripe, so it refuses an account Stripe
       is billing (change or cancel the subscription there first) unless
@@ -155,6 +174,24 @@ fn print_key(key: &IssuedKey) {
     println!("Store it now: only its hash is kept, so it cannot be shown again.");
 }
 
+fn print_emailed(sent: &email::EmailedKeys) {
+    println!("Emailed to {}:", sent.to);
+    println!("  API key {} ({})", sent.live.id, sent.live.prefix);
+    println!("  test key {} ({})", sent.test.id, sent.test.prefix);
+    println!("The keys themselves aren't shown here: only their hashes are kept.");
+}
+
+/// Resend, from RESEND_API_KEY and EMAIL_FROM (the environment or
+/// backend/.env), for emailing keys.
+fn mailer() -> Result<email::Mailer, String> {
+    let _ = dotenvy::dotenv();
+    let config = config::email_from_env()?.ok_or(
+        "emailing the keys needs RESEND_API_KEY and EMAIL_FROM (in backend/.env); without --email the keys are \
+         printed instead",
+    )?;
+    Ok(email::Mailer::new(config))
+}
+
 fn fmt_limit<T: std::fmt::Display>(value: Option<T>) -> String {
     value.map_or_else(|| "unlimited".to_owned(), |v| v.to_string())
 }
@@ -164,7 +201,7 @@ fn fmt_time(t: DateTime<Utc>) -> String {
 }
 
 fn plan_flag(value: &str) -> Result<Plan, String> {
-    Plan::parse(value).ok_or_else(|| "--plan must be free, starter, pro, scale, trial or paid".to_owned())
+    Plan::parse(value).ok_or_else(|| "--plan must be free, basic, startup, scale, trial or paid".to_owned())
 }
 
 /// Short grace-period state for `list`.
@@ -183,6 +220,21 @@ fn print_limits(a: &Account) {
             println!("  trial started     {}", fmt_time(started));
         }
         println!("  trial ends        {}", fmt_time(ends));
+    }
+    if let (Some(sustained), Some(burst)) = (a.sustained_per_min, a.burst_size) {
+        println!("  mode              {}", a.mode);
+        println!("  actions/minute    {sustained}, burst {burst} (Hard Cap)");
+        if let (Some(flex), Some(flex_burst)) = (a.flex_per_min, a.flex_burst_size) {
+            let free = if a.plan == Plan::Free { " (grace period only)" } else { "" };
+            println!("  flex              {flex}/minute, burst {flex_burst}{free}");
+        }
+        println!("  hourly line       {}", fmt_limit(a.hourly_line));
+        println!("  max tenants       {}", fmt_limit(a.max_tenants));
+        println!("  reads/second      {}", fmt_limit(a.read_rate_limit_per_sec));
+        if let Some(email) = &a.owner_email {
+            println!("  owner email       {email}");
+        }
+        return;
     }
     println!("  actions/month     {}", fmt_limit(a.monthly_request_limit));
     println!("  actions/hour      {}", fmt_limit(a.hourly_request_limit));
@@ -225,6 +277,7 @@ fn limit_change(flags: &Flags) -> Result<LimitChange, String> {
         rate_limit_per_sec: flags.limit("rate-limit")?,
         burst_per_sec: flags.limit("burst")?,
         read_rate_limit_per_sec: flags.limit("read-rate-limit")?,
+        ..LimitChange::default()
     })
 }
 
@@ -338,7 +391,7 @@ fn prompt_name(url: &str) -> String {
 }
 
 fn history_file() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".tokenledger_admin_history"))
+    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".strictledger_admin_history"))
 }
 
 async fn shell(pool: &PgPool, url: &str) -> ExitCode {
@@ -355,7 +408,7 @@ async fn shell(pool: &PgPool, url: &str) -> ExitCode {
         let _ = editor.load_history(path);
     }
     let prompt = format!("admin@{}> ", prompt_name(url));
-    println!("TokenLedger admin shell. Type `help` for commands. {SHELL_HELP}");
+    println!("StrictLedger admin shell. Type `help` for commands. {SHELL_HELP}");
 
     loop {
         // Reading a line blocks; let the runtime move other tasks off this thread.
@@ -415,6 +468,10 @@ async fn run(pool: &PgPool, command: &str, flags: &Flags) -> Result<(), String> 
                 return Err(NO_TRIAL_WITHOUT_A_CARD.to_owned());
             }
             let mut new = NewAccount::on_plan(name, plan);
+            new.owner_email = flags.opt("email").map(str::to_owned);
+            if new.owner_email.as_deref().is_some_and(|e| !e.contains('@')) {
+                return Err("--email must be an email address".to_owned());
+            }
             let change = limit_change(flags)?;
             if let Some(v) = change.monthly_request_limit {
                 new.monthly_request_limit = v;
@@ -437,10 +494,26 @@ async fn run(pool: &PgPool, command: &str, flags: &Flags) -> Result<(), String> 
             if let Some(v) = change.read_rate_limit_per_sec {
                 new.read_rate_limit_per_sec = v;
             }
+            // With an email, the keys go there and only there.
+            let mailer = match (&new.owner_email, flags.has("no-key")) {
+                (Some(_), false) => Some(mailer()?),
+                _ => None,
+            };
             let account = accounts::create_account(&pool, &new).await.map_err(db)?;
             println!("Created account {} ({}, plan {})", account.id, account.name, account.plan);
             print_limits(&account);
-            if !flags.has("no-key") {
+            if let Some(mailer) = mailer {
+                println!();
+                println!("Emailing the API key and test key to {} …", account.owner_email.as_deref().unwrap_or("?"));
+                let sent = email::email_new_keys(&pool, &mailer, &account.id, flags.opt("key-label")).await.map_err(|e| {
+                    format!(
+                        "{e}\nThe account {id} has no keys. Fix the address with `set-email --account {id} --email …`, \
+                         then run `email-keys --account {id}`.",
+                        id = account.id
+                    )
+                })?;
+                print_emailed(&sent);
+            } else if !flags.has("no-key") {
                 println!();
                 let key = accounts::issue_key(&pool, &account.id, flags.opt("key-label")).await.map_err(db)?;
                 print_key(&key);
@@ -453,6 +526,12 @@ async fn run(pool: &PgPool, command: &str, flags: &Flags) -> Result<(), String> 
                     .ok_or("account not found")?;
                 print_key(&test);
             }
+        }
+        "email-keys" => {
+            let account_id = flags.req("account")?;
+            let mailer = mailer()?;
+            let sent = email::email_new_keys(&pool, &mailer, account_id, flags.opt("label")).await?;
+            print_emailed(&sent);
         }
         "create-key" => {
             let account_id = flags.req("account")?;
@@ -553,9 +632,11 @@ async fn run(pool: &PgPool, command: &str, flags: &Flags) -> Result<(), String> 
         "billing" => {
             let account_id = flags.req("account")?;
             let a = accounts::get_account(&pool, account_id).await.map_err(db)?.ok_or("account not found")?;
-            let base = std::env::var("PUBLIC_BASE_URL").unwrap_or_else(|_| "https://tokenledger-api.fly.dev".to_owned());
+            let base = std::env::var("PUBLIC_BASE_URL").unwrap_or_else(|_| "https://strictledger-api.fly.dev".to_owned());
             println!("{account_id} ({}, plan {}):", a.name, a.plan);
             println!("  card link         {}/billing/card/{}", base.trim_end_matches('/'), a.card_token);
+            println!("  account page      {}/billing/account/{}", base.trim_end_matches('/'), a.card_token);
+            println!("  mode              {}", a.mode);
             let b = billing::account_billing(&pool, account_id).await.map_err(db)?;
             let b = b.as_ref();
             match b.and_then(|b| b.card_added_at) {
@@ -573,17 +654,34 @@ async fn run(pool: &PgPool, command: &str, flags: &Flags) -> Result<(), String> 
             {
                 let starts = a.trial_started_at.unwrap_or(ends - Duration::days(accounts::TRIAL_DAYS));
                 let so_far = traffic::summary(&pool, account_id, starts, ends).await.map_err(db)?;
-                let plan = traffic::fitting_plan(&so_far);
-                let held_back: Vec<String> = accounts::BILLED_PLANS
-                    .iter()
-                    .map(|p| format!("{p} {}", so_far.held_back(*p)))
-                    .collect();
+                let matched =
+                    traffic::trial_match(&pool, account_id, starts, Utc::now().min(ends)).await.map_err(db)?;
                 println!(
-                    "  after the trial   {plan} ({} actions, peak {}/s; actions each plan would have held back: {})",
+                    "  traffic so far    fits {} (95th percentile hour {:.0} actions; {} actions in all, peak {}/s)",
+                    matched.plan,
+                    matched.p95,
                     so_far.actions(),
-                    so_far.peak_actions_per_sec(),
-                    held_back.join(", ")
+                    so_far.peak_actions_per_sec()
                 );
+                match a.pending_plan {
+                    Some(plan) => println!("  quoted            {plan}: billed at it when the trial ends"),
+                    None => println!("  quoted            not yet (48 hours before the trial ends)"),
+                }
+            } else if let (Some(plan), Some(at)) = (a.pending_plan, a.pending_plan_at) {
+                println!("  scheduled         {plan} from {}", fmt_time(at));
+            }
+            if let Some(at) = a.upgrade_notice_at {
+                let state = if a.upgrade_declined { "declined" } else { "applies 72 h after it" };
+                println!("  upgrade notice    sent {} ({state})", fmt_time(at));
+            }
+            if let Some(from) = a.hard_cap_from {
+                println!("  hard cap from     {}", fmt_time(from));
+            }
+            if let Some(until) = a.downgrade_muted_until.filter(|u| *u > Utc::now()) {
+                println!("  drop offers muted until {}", fmt_time(until));
+            }
+            if let (Some(start), Some(end)) = (b.and_then(|b| b.period_start), b.and_then(|b| b.period_end)) {
+                println!("  billing period    {} to {}", fmt_time(start), fmt_time(end));
             }
             if let Some(plan) = b.and_then(|b| b.billed_plan) {
                 let since = b.and_then(|b| b.billing_started_at).map_or("not yet charged".to_owned(), fmt_time);
@@ -614,7 +712,7 @@ async fn run(pool: &PgPool, command: &str, flags: &Flags) -> Result<(), String> 
                 return Err(format!(
                     "{account_id} is billed through Stripe ({what}), and set-plan doesn't change that: Stripe would \
                      keep charging for the old plan. Change or cancel the subscription in Stripe first, or pass \
-                     --force to change only TokenLedger's plan."
+                     --force to change only StrictLedger's plan."
                 ));
             }
             found(accounts::set_plan(&pool, account_id, plan, keep_limits).await.map_err(db)?, "account")?;
@@ -624,6 +722,29 @@ async fn run(pool: &PgPool, command: &str, flags: &Flags) -> Result<(), String> 
                 plan.as_str()
             );
             print_limits(&a);
+        }
+        "set-mode" => {
+            let account_id = flags.req("account")?;
+            let mode = Mode::parse(flags.req("mode")?).ok_or("--mode must be flex or hard_cap")?;
+            let a = accounts::get_account(&pool, account_id).await.map_err(db)?.ok_or("account not found")?;
+            if a.live_account_id.is_some() {
+                return Err("that is a test account: it has fixed limits and no mode".to_owned());
+            }
+            if a.sustained_per_min.is_none() {
+                return Err(format!("{account_id} is on a custom plan, which has no modes"));
+            }
+            found(accounts::set_mode(&pool, account_id, mode).await.map_err(db)?, "account")?;
+            println!("{account_id} is now in {mode} mode (running servers apply it within their auth cache TTL)");
+        }
+        "set-email" => {
+            let account_id = flags.req("account")?;
+            let email = match flags.req("email")? {
+                "none" => None,
+                email if email.contains('@') => Some(email),
+                _ => return Err("--email must be an email address or none".to_owned()),
+            };
+            found(accounts::set_owner_email(&pool, account_id, email).await.map_err(db)?, "account")?;
+            println!("{account_id}'s owner email is now {}", email.unwrap_or("none"));
         }
         "set-limits" => {
             let account_id = flags.req("account")?;
@@ -735,7 +856,7 @@ mod tests {
 
     #[test]
     fn prompt_names_the_database() {
-        assert_eq!(prompt_name("postgres://postgres:postgres@localhost:5432/tokenledger"), "local");
+        assert_eq!(prompt_name("postgres://postgres:postgres@localhost:5432/strictledger"), "local");
         assert_eq!(
             prompt_name("postgresql://postgres.abc:pw@aws-0-eu-west-1.pooler.supabase.com:5432/postgres"),
             "supabase"
